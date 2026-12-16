@@ -94,15 +94,25 @@ class SimAdapter:
         """Attach or detach a RolloutRecorder for automatic frame capture during skills."""
         self._recorder = recorder
 
+    @property
+    def last_reset_settle_steps(self) -> int:
+        """Number of internal settling physics ticks run during the most recent reset()."""
+        return self._env.last_reset_settle_steps
+
     def reset(self, seed: int = 0) -> SceneState:
-        """Deterministically reset simulation state for ``seed``."""
+        """Deterministically reset simulation state for ``seed``.
+
+        Internal settling steps execute inside ``reset_seed`` before episode
+        counters are zeroed so ``SceneState.sim_steps`` starts cleanly at ``0``
+        and equals the exact count of post-reset episode ``env.step()`` calls.
+        """
         if self._closed:
             raise RuntimeError("Cannot reset a closed SimAdapter")
         self._seed = int(seed)
+        self._env.reset_seed(self._seed)
         self._step = 0
         self._sim_steps = 0
         self._record_counter = 0
-        self._env.reset_seed(self._seed)
         self._initialized = True
         if self._recorder is not None:
             self._recorder.capture(self)
@@ -186,10 +196,8 @@ class SimAdapter:
         force_norm = self._env.get_ee_force_norm()
         force_err = self.safety_gate.check_force(force_norm)
         if force_err is not None:
-            # Fail-closed immediate stop command
-            stop_action = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, float(clamped[6])])
-            self._env.step(stop_action)
-            self._sim_steps += 1
+            # Fail-closed immediate halt: zero ctrl & arm qvel without advancing another sim step
+            self._env.halt_immediately()
             return force_err
         return None
 
@@ -288,11 +296,27 @@ class SimAdapter:
                 keyframe_path=None,
             )
 
-    def nudge_object(self, name: str, dxyz: tuple[float, float, float]) -> SceneState:
-        """Phase-2 perturbation helper: shift a movable object by dxyz and return state."""
+    def nudge_object(
+        self,
+        name: str,
+        dxyz: tuple[float, float, float],
+        *,
+        max_delta_m: float = 0.25,
+    ) -> SceneState:
+        """Trusted experiment-harness perturbation API (not exposed to System-2 planner).
+
+        Enforces movable-object checks, finite real displacement bounds
+        (``||dxyz|| <= max_delta_m``), and workspace AABB containment against
+        ``self.safety_gate.workspace_bounds``.
+        """
         if self._closed or not self._initialized:
             raise RuntimeError("SimAdapter is not initialized; call reset() first")
-        self._env.nudge_object(name, dxyz)
+        self._env.nudge_object(
+            name,
+            dxyz,
+            workspace_bounds=self.safety_gate.workspace_bounds,
+            max_delta_m=max_delta_m,
+        )
         return self.get_scene_state()
 
     def render_rgb(self, camera: str = "agentview") -> np.ndarray:

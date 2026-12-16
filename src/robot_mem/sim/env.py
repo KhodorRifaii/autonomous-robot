@@ -7,6 +7,8 @@ Phase-2 perturbation hooks (overhead obstacle, custom cube friction, nudging).
 
 from __future__ import annotations
 
+import math
+import numbers
 import os
 import platform
 import sys
@@ -48,6 +50,14 @@ BIN_CONTAINMENT_TOL_XY = 0.058
 
 OBSTACLE_HALF_EXTENTS = (0.08, 0.04, 0.015)
 OBSTACLE_POSITION = (0.0, -0.08, TABLE_OFFSET[2] + 0.14)
+
+RESET_SETTLE_STEPS = 8
+MAX_NUDGE_DELTA_M = 0.25
+DEFAULT_NUDGE_WORKSPACE: dict[str, list[float]] = {
+    "x": [-0.30, 0.30],
+    "y": [-0.35, 0.35],
+    "z": [0.80, 1.30],
+}
 
 
 def assert_viewer_supported(viewer: bool) -> None:
@@ -106,6 +116,8 @@ class TabletopPickPlaceEnv(ManipulationEnv):
         self._passive_viewer: Any | None = None
         self._last_sync_time: float | None = None
         self._initial_build_done = False
+        self.last_reset_settle_steps: int = 0
+        self.episode_steps: int = 0
 
         self.scene_objects: dict[str, BoxObject] = {}
         self.object_bboxes: dict[str, tuple[float, float, float]] = {}
@@ -317,11 +329,30 @@ class TabletopPickPlaceEnv(ManipulationEnv):
 
     def step(self, action: np.ndarray) -> tuple[Any, float, bool, dict[str, Any]]:
         result = super().step(action)
+        self.episode_steps += 1
         self.sync_viewer()
         return result
 
+    def halt_immediately(self) -> None:
+        """Zero actuator commands and arm joint velocities without advancing physics.
+
+        Used on fail-closed runtime safety aborts (e.g. FORCE_LIMIT_EXCEEDED) so
+        zero extra forward ``sim.step()`` ticks execute after threshold detection.
+        """
+        self.sim.data.ctrl[:] = 0.0
+        arm_vel_idxs = self.robots[0]._ref_joint_vel_indexes
+        self.sim.data.qvel[arm_vel_idxs] = 0.0
+        mujoco.mj_forward(self.sim.model._model, self.sim.data._data)
+        self.sync_viewer()
+
     def reset_seed(self, seed: int = 0) -> dict[str, Any]:
-        """Deterministically reset robot and objects for a given integer seed."""
+        """Deterministically reset robot and objects for a given integer seed.
+
+        Executes ``RESET_SETTLE_STEPS`` (8) internal open-gripper settling ticks
+        so tabletop objects rest stably before episode step 0. Exposes the exact
+        settling tick count on ``self.last_reset_settle_steps`` and resets
+        ``self.episode_steps`` to ``0`` once settled.
+        """
         self.rng = np.random.default_rng(int(seed))
         if self.placement_initializer is not None:
             self.placement_initializer.rng = self.rng
@@ -329,8 +360,10 @@ class TabletopPickPlaceEnv(ManipulationEnv):
         self.sync_viewer()
         # Open gripper and settle cube cleanly onto the table surface
         settle_action = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0], dtype=np.float64)
-        for _ in range(8):
+        for _ in range(RESET_SETTLE_STEPS):
             obs, _, _, _ = self.step(settle_action)
+        self.last_reset_settle_steps = RESET_SETTLE_STEPS
+        self.episode_steps = 0
         return obs
 
     def reward(self, action: np.ndarray | None = None) -> float:
@@ -402,18 +435,64 @@ class TabletopPickPlaceEnv(ManipulationEnv):
                 contacts[e2].add(e1)
         return {name: sorted(peers) for name, peers in contacts.items()}
 
-    def nudge_object(self, name: str, dxyz: tuple[float, float, float]) -> None:
-        """Phase-2 perturbation hook: shift a free-joint object's position by dxyz."""
+    def nudge_object(
+        self,
+        name: str,
+        dxyz: tuple[float, float, float],
+        *,
+        workspace_bounds: dict[str, list[float]] | None = None,
+        max_delta_m: float = MAX_NUDGE_DELTA_M,
+    ) -> None:
+        """Trusted experiment-harness perturbation API (never a System-2 planner skill).
+
+        Shifts a movable object's position by ``dxyz`` with strict fail-closed
+        validation on input types, displacement magnitude, and resulting
+        workspace AABB containment.
+        """
+        if not isinstance(name, str):
+            raise ValueError(f"Object name must be a string, got {type(name).__name__}")
         obj = self.scene_objects.get(name)
         if obj is None:
             raise KeyError(f"Unknown scene object: {name!r}")
-        if not obj.joints:
-            raise ValueError(f"Object {name!r} is static and cannot be nudged")
-        delta = np.asarray(dxyz, dtype=np.float64)
-        if delta.shape != (3,) or not np.all(np.isfinite(delta)):
-            raise ValueError("dxyz must be a finite 3-element vector")
+        if not self.is_object_movable(name):
+            raise ValueError(f"Object {name!r} is static/immovable and cannot be nudged")
+
+        if isinstance(max_delta_m, (bool, np.bool_)) or not isinstance(max_delta_m, numbers.Real):
+            raise ValueError("max_delta_m must be a positive finite real number")
+        max_mag = float(max_delta_m)
+        if not math.isfinite(max_mag) or max_mag <= 0.0:
+            raise ValueError("max_delta_m must be a positive finite real number")
+
+        if not isinstance(dxyz, (tuple, list, np.ndarray)) or len(dxyz) != 3:
+            raise ValueError("dxyz must be a 3-element sequence of finite numbers")
+        coords: list[float] = []
+        for elem in dxyz:
+            if isinstance(elem, (bool, np.bool_)) or not isinstance(elem, numbers.Real):
+                raise ValueError(f"dxyz elements must be finite real numbers, got {type(elem).__name__}")
+            val = float(elem)
+            if not math.isfinite(val):
+                raise ValueError("dxyz elements must be finite (no NaN or Inf)")
+            coords.append(val)
+
+        delta = np.array(coords, dtype=np.float64)
+        mag = float(np.linalg.norm(delta))
+        if mag > max_mag:
+            raise ValueError(
+                f"Nudge displacement magnitude {mag:.4f} m exceeds max_delta_m={max_mag:.4f} m"
+            )
+
         qpos = np.asarray(self.sim.data.get_joint_qpos(obj.joints[0]), dtype=np.float64).copy()
-        qpos[:3] += delta
+        new_pos = qpos[:3] + delta
+        bounds = workspace_bounds or DEFAULT_NUDGE_WORKSPACE
+        for idx, axis in enumerate(("x", "y", "z")):
+            lo, hi = float(bounds[axis][0]), float(bounds[axis][1])
+            if float(new_pos[idx]) < lo or float(new_pos[idx]) > hi:
+                raise ValueError(
+                    f"Nudged position {tuple(float(v) for v in new_pos)} violates workspace "
+                    f"bound on axis '{axis}' [{lo}, {hi}]"
+                )
+
+        qpos[:3] = new_pos
         self.sim.data.set_joint_qpos(obj.joints[0], qpos)
         self.sim.forward()
         self.sync_viewer()

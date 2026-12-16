@@ -12,7 +12,15 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, Protocol, Union, runtime_checkable
 
 import numpy as np
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 _STRICT_MODEL_CONFIG = ConfigDict(extra="forbid", allow_inf_nan=False)
 
@@ -48,11 +56,24 @@ def _validate_non_empty_str(value: Any) -> str:
     return value
 
 
+def _validate_unit_quat(
+    quat: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    """Ensure quaternions are non-degenerate unit quaternions (within 1e-2)."""
+    norm = math.sqrt(sum(c * c for c in quat))
+    if not math.isfinite(norm) or abs(norm - 1.0) > 1e-2:
+        raise ValueError(f"Quaternion must have unit norm (within 1e-2), got norm={norm:.6f}")
+    return quat
+
+
 FiniteFloat = Annotated[float, BeforeValidator(_validate_finite_float)]
 StrictInt = Annotated[int, BeforeValidator(_validate_non_bool_int)]
 StrictStr = Annotated[str, BeforeValidator(_validate_non_empty_str)]
 Vec3 = tuple[FiniteFloat, FiniteFloat, FiniteFloat]
-QuatXYZW = tuple[FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat]
+QuatXYZW = Annotated[
+    tuple[FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat],
+    AfterValidator(_validate_unit_quat),
+]
 
 SafetyErrorCode = Literal[
     "UNKNOWN_SKILL",
@@ -113,7 +134,12 @@ class GoalSpec(BaseModel):
 
 
 class SceneState(BaseModel):
-    """JSON-serializable geometric and contact snapshot of the scene."""
+    """JSON-serializable geometric and contact snapshot of the scene.
+
+    ``sim_steps`` counts exact post-reset episode ``env.step()`` calls since
+    ``reset()`` returned (always ``0`` immediately after ``reset()``; internal
+    reset settling ticks are tracked separately on the adapter/environment).
+    """
 
     model_config = _STRICT_MODEL_CONFIG
 
@@ -124,6 +150,41 @@ class SceneState(BaseModel):
     objects: dict[StrictStr, ObjectState]
     robot: RobotState
     goal: GoalSpec
+
+    @model_validator(mode="after")
+    def _validate_cross_field_consistency(self) -> SceneState:
+        if self.step < 0:
+            raise ValueError(f"step must be non-negative, got {self.step}")
+        if self.sim_steps < 0:
+            raise ValueError(f"sim_steps must be non-negative, got {self.sim_steps}")
+
+        for key, obj in self.objects.items():
+            if key != obj.name:
+                raise ValueError(
+                    f"objects key {key!r} does not match ObjectState.name {obj.name!r}"
+                )
+
+        holding = self.robot.holding
+        if holding is not None:
+            if holding not in self.objects:
+                raise ValueError(
+                    f"robot.holding {holding!r} does not exist in SceneState.objects"
+                )
+            if not self.objects[holding].in_gripper:
+                raise ValueError(
+                    f"robot.holding {holding!r} requires objects[{holding!r}].in_gripper == True"
+                )
+
+        if self.scene_id != "uninitialized":
+            if self.goal.target_object not in self.objects:
+                raise ValueError(
+                    f"goal.target_object {self.goal.target_object!r} not found in SceneState.objects"
+                )
+            if self.goal.destination not in self.objects:
+                raise ValueError(
+                    f"goal.destination {self.goal.destination!r} not found in SceneState.objects"
+                )
+        return self
 
 
 class MoveToCall(BaseModel):

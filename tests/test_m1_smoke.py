@@ -11,14 +11,19 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from robot_mem.contracts import (
+    GoalSpec,
     GraspCall,
     MoveToCall,
+    ObjectState,
     PlaceCall,
     PushAsideCall,
     RobotEnvAdapter,
+    RobotState,
+    SceneState,
     SkillResult,
 )
 from robot_mem.sim import RolloutRecorder, SafetyGate, SimAdapter
+from robot_mem.sim.env import RESET_SETTLE_STEPS
 
 
 @pytest.fixture(scope="module")
@@ -41,6 +46,17 @@ def test_deterministic_seed_reset_and_json_contract(adapter: SimAdapter) -> None
     assert "table" in s1.objects["red_cube"].contact_with
     assert s1.objects["red_cube"].movable is True
     assert s1.objects["bin"].movable is False
+
+    # Reset accounting: sim_steps starts cleanly at 0 after RESET_SETTLE_STEPS internal ticks
+    assert s1.sim_steps == 0
+    assert adapter.last_reset_settle_steps == RESET_SETTLE_STEPS
+    assert adapter._env.episode_steps == 0
+
+    r_move = adapter.execute_skill(MoveToCall(target_xyz=(0.0, 0.0, 1.0)))
+    assert r_move.ok
+    assert r_move.steps_taken > 0
+    assert r_move.state_after.sim_steps == r_move.steps_taken
+    assert adapter._env.episode_steps == r_move.steps_taken
 
     # SceneState must be 100% JSON-serializable geometric + contact truth
     dumped = json.loads(s1.model_dump_json())
@@ -351,3 +367,119 @@ def test_scripted_pick_and_place_with_mp4_recording(
         reader.close()
     assert len(frames) > 10
     assert frames[0].ndim == 3 and frames[0].shape[2] == 3
+
+
+def test_force_limit_immediate_halt_without_extra_step() -> None:
+    # Low force threshold (1.0 N < ~3.9 N Panda wrist baseline) triggers on step 1
+    strict_gate = SafetyGate(max_force_norm=1.0)
+    with SimAdapter(safety_gate=strict_gate, camera_height=120, camera_width=160) as sim:
+        s0 = sim.reset(seed=0)
+        assert s0.sim_steps == 0
+        assert sim._env.episode_steps == 0
+
+        res = sim.execute_skill(MoveToCall(target_xyz=(0.0, 0.0, 1.02)))
+        assert not res.ok
+        assert res.status == "EXECUTION_FAILED"
+        assert res.verifier_signal == "collision_force_exceeded"
+        assert res.safety_error is not None
+        assert res.safety_error.code == "FORCE_LIMIT_EXCEEDED"
+        # Immediate halt must execute ZERO extra forward physics steps after threshold detection
+        assert res.steps_taken == 1
+        assert res.state_after.sim_steps == 1
+        assert sim._env.episode_steps == 1
+        assert np.allclose(sim._env.sim.data.ctrl, 0.0)
+        arm_vel_idxs = sim._env.robots[0]._ref_joint_vel_indexes
+        assert np.allclose(sim._env.sim.data.qvel[arm_vel_idxs], 0.0)
+
+
+def test_nudge_object_bounds_and_validation(adapter: SimAdapter) -> None:
+    s0 = adapter.reset(seed=0)
+    orig_pos = s0.objects["red_cube"].pos_xyz
+
+    # Valid small nudge inside workspace succeeds
+    s1 = adapter.nudge_object("red_cube", (0.02, 0.0, 0.0))
+    assert abs((s1.objects["red_cube"].pos_xyz[0] - orig_pos[0]) - 0.02) < 1e-4
+
+    # Invalid inputs and out-of-bounds nudges fail closed without mutating cube position
+    before_pos = s1.objects["red_cube"].pos_xyz
+    with pytest.raises(ValueError):
+        adapter.nudge_object("bin", (0.01, 0.0, 0.0))  # static fixture
+    with pytest.raises(ValueError):
+        adapter.nudge_object("red_cube", (True, 0.0, 0.0))  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        adapter.nudge_object("red_cube", (np.bool_(False), 0.0, 0.0))  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        adapter.nudge_object("red_cube", (float("nan"), 0.0, 0.0))
+    with pytest.raises(ValueError):
+        adapter.nudge_object("red_cube", (0.30, 0.0, 0.0))  # > max_delta_m=0.25
+    with pytest.raises(ValueError):
+        adapter.nudge_object("red_cube", (0.0, 0.0, -0.10))  # below table z_min=0.80
+    assert adapter.get_scene_state().objects["red_cube"].pos_xyz == before_pos
+
+
+def test_scene_state_quaternion_and_consistency_validators(adapter: SimAdapter) -> None:
+    valid = adapter.reset(seed=0)
+
+    # Degenerate zero and non-unit quaternions must be rejected
+    with pytest.raises(ValidationError):
+        ObjectState(
+            name="red_cube",
+            pos_xyz=(0.0, 0.0, 0.82),
+            quat_xyzw=(0.0, 0.0, 0.0, 0.0),
+            bbox_xyz=(0.044, 0.044, 0.044),
+            in_gripper=False,
+            contact_with=[],
+        )
+    with pytest.raises(ValidationError):
+        RobotState(
+            ee_xyz=(0.0, 0.0, 1.0),
+            ee_quat_xyzw=(2.0, 0.0, 0.0, 0.0),
+            gripper_width=0.08,
+            holding=None,
+            ee_force_norm=3.0,
+        )
+
+    # Cross-field consistency: dangling robot.holding must fail
+    bad_robot_dangling = valid.robot.model_copy(update={"holding": "ghost_cube"})
+    with pytest.raises(ValidationError):
+        SceneState(
+            scene_id=valid.scene_id,
+            seed=valid.seed,
+            step=valid.step,
+            sim_steps=valid.sim_steps,
+            objects=valid.objects,
+            robot=bad_robot_dangling,
+            goal=valid.goal,
+        )
+
+    # Cross-field consistency: holding object with in_gripper=False must fail
+    bad_robot_mismatch = valid.robot.model_copy(update={"holding": "red_cube"})
+    with pytest.raises(ValidationError):
+        SceneState(
+            scene_id=valid.scene_id,
+            seed=valid.seed,
+            step=valid.step,
+            sim_steps=valid.sim_steps,
+            objects=valid.objects,
+            robot=bad_robot_mismatch,
+            goal=valid.goal,
+        )
+
+    # Cross-field consistency: missing goal.target_object or goal.destination must fail
+    bad_goal = GoalSpec(
+        instruction=valid.goal.instruction,
+        target_object="missing_cube",
+        destination="bin",
+        destination_xyz=valid.goal.destination_xyz,
+        success=False,
+    )
+    with pytest.raises(ValidationError):
+        SceneState(
+            scene_id=valid.scene_id,
+            seed=valid.seed,
+            step=valid.step,
+            sim_steps=valid.sim_steps,
+            objects=valid.objects,
+            robot=valid.robot,
+            goal=bad_goal,
+        )
