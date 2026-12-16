@@ -7,6 +7,7 @@ import asyncio
 import math
 import os
 import platform
+import stat
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -71,8 +72,14 @@ def _validate_child_output_path(output_root: Path, filename: str) -> Path:
     candidate = output_root / filename
     if candidate.is_symlink():
         raise ValueError(f"Refusing to overwrite symlinked output file: {candidate}")
-    if candidate.exists() and candidate.is_dir():
-        raise ValueError(f"Output file path is an existing directory: {candidate}")
+    if candidate.exists():
+        if candidate.is_dir():
+            raise ValueError(f"Output file path is an existing directory: {candidate}")
+        st = os.lstat(candidate)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            raise ValueError(
+                f"Refusing non-regular or hard-linked output file (nlink={st.st_nlink}): {candidate}"
+            )
     resolved = candidate.resolve()
     try:
         resolved.relative_to(output_root)
@@ -86,11 +93,19 @@ def _validate_child_output_path(output_root: Path, filename: str) -> Path:
 def _init_empty_jsonl(jsonl_path: Path) -> None:
     if jsonl_path.is_symlink():
         raise ValueError(f"Refusing to overwrite symlinked JSONL file: {jsonl_path}")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    flags = os.O_WRONLY | os.O_CREAT
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     fd = os.open(str(jsonl_path), flags, 0o644)
-    os.close(fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            raise ValueError(
+                f"Refusing non-regular or hard-linked JSONL file (nlink={st.st_nlink}): {jsonl_path}"
+            )
+        os.ftruncate(fd, 0)
+    finally:
+        os.close(fd)
 
 
 def _positive_int(value: str) -> int:
@@ -333,6 +348,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             mp4_path=mp4_path,
         )
     )
+    if any(t.error is not None for t in traces):
+        return 1
     return 0
 
 

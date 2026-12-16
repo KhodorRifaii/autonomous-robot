@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -276,6 +277,11 @@ def _append_jsonl_line(
         flags |= os.O_NOFOLLOW
     fd = os.open(str(resolved), flags, 0o644)
     try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            raise ValueError(
+                f"Refusing non-regular or hard-linked JSONL file (nlink={st.st_nlink}): {resolved}"
+            )
         fh = os.fdopen(fd, "w", encoding="utf-8")
     except BaseException:
         os.close(fd)

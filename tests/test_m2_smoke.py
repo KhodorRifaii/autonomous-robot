@@ -371,6 +371,16 @@ def test_cli_preflight_and_output_dir_hardening(
     rc_sym = cli_main(["--provider", "mock", "--seeds", "1", "--output-dir", str(sym_dir)])
     assert rc_sym != 0
 
+    # Hard-linked episodes.jsonl rejected before truncation
+    victim = tmp_path / "victim.txt"
+    victim.write_text("do-not-truncate", encoding="utf-8")
+    hard_dir = tmp_path / "hard_out"
+    hard_dir.mkdir()
+    (hard_dir / "episodes.jsonl").hardlink_to(victim)
+    rc_hard = cli_main(["--provider", "mock", "--seeds", "1", "--output-dir", str(hard_dir), "--record-seed", "-1"])
+    assert rc_hard != 0
+    assert victim.read_text(encoding="utf-8") == "do-not-truncate"
+
 
 def test_end_to_end_mock_episode_succeeds_with_jsonl_and_mp4(tmp_path: Path) -> None:
     mp4_path = tmp_path / "seed_0.mp4"
