@@ -19,7 +19,7 @@ _STRICT_MODEL_CONFIG = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 def _validate_finite_float(value: Any) -> float:
     """Ensure numeric values are real numbers (never bool) and finite."""
-    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
         raise ValueError(f"Expected a finite real number, got {type(value).__name__}")
     try:
         out = float(value)
@@ -32,15 +32,19 @@ def _validate_finite_float(value: Any) -> float:
 
 def _validate_non_bool_int(value: Any) -> int:
     """Ensure integer fields do not silently coerce booleans."""
-    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Integral):
         raise ValueError(f"Expected an integer, got {type(value).__name__}")
     return int(value)
 
 
 def _validate_non_empty_str(value: Any) -> str:
-    """Ensure identifier strings are actual strings (never coerced non-strings)."""
+    """Ensure identifier strings are valid UTF-8 strings (no non-strings or lone surrogates)."""
     if not isinstance(value, str):
         raise ValueError(f"Expected a string, got {type(value).__name__}")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("String contains invalid UTF-8 lone surrogate characters") from exc
     return value
 
 

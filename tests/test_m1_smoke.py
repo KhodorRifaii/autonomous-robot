@@ -147,6 +147,19 @@ def test_safety_gate_rejections(adapter: SimAdapter) -> None:
     parsed_json = json.loads(r_surrogate.model_dump_json())
     assert parsed_json["raw_call"]["big"] == "<int-out-of-range>"
 
+    # Lone UTF-16 surrogates in valid schema string fields (Grasp/Place/PushAside)
+    for bad_payload in (
+        {"skill": "grasp", "target": "\ud800bad"},
+        {"skill": "place", "destination": "\ud800bin"},
+        {"skill": "push_aside", "target": "\ud800cube", "dx": 0.05, "dy": 0.0},
+    ):
+        r_bad_str = adapter.execute_skill(bad_payload)
+        assert r_bad_str.status == "REJECTED_BY_SAFETY"
+        assert r_bad_str.skill is None
+        assert r_bad_str.safety_error is not None
+        assert r_bad_str.safety_error.code == "SCHEMA_INVALID"
+        json.loads(r_bad_str.model_dump_json())
+
     # 4. OUT_OF_WORKSPACE
     r_oob = adapter.execute_skill(MoveToCall(target_xyz=(0.95, 0.0, 1.0)))
     assert r_oob.status == "REJECTED_BY_SAFETY"
@@ -212,7 +225,10 @@ def test_safety_gate_workspace_ceiling_and_runtime_guards() -> None:
         tight_gate.clamp_action(np.zeros(7), True)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         tight_gate.clamp_action([True, 0, 0, 0, 0, 0, 0], 0.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        tight_gate.clamp_action([np.bool_(True), 0, 0, 0, 0, 0, 0], 0.5)  # type: ignore[arg-type]
     assert tight_gate.check_force(True) is not None  # type: ignore[arg-type]
+    assert tight_gate.check_force(np.bool_(True)) is not None  # type: ignore[arg-type]
     assert tight_gate.check_force(-1.0) is not None
 
     with SimAdapter(safety_gate=tight_gate, camera_height=120, camera_width=160) as sim:

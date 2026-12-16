@@ -661,13 +661,17 @@ class SafetyGate:
 
     def clamp_action(self, action: np.ndarray, speed_scale: float) -> np.ndarray:
         """Clamp a 7-DoF OSC_POSE action vector [dx, dy, dz, rx, ry, rz, grip]."""
-        if isinstance(speed_scale, bool) or not isinstance(speed_scale, numbers.Real):
+        if isinstance(speed_scale, (bool, np.bool_)) or not isinstance(speed_scale, numbers.Real):
             raise ValueError("speed_scale must be a positive finite float (not bool)")
-        if isinstance(action, (list, tuple)) and any(isinstance(x, bool) for x in action):
+        if isinstance(action, (list, tuple)) and any(
+            isinstance(x, (bool, np.bool_)) for x in action
+        ):
             raise ValueError("OSC action must not contain boolean values")
         raw_arr = np.asarray(action)
         if raw_arr.dtype == np.bool_ or raw_arr.shape != (7,):
             raise ValueError("OSC action must be a finite numeric 7-element vector")
+        if raw_arr.dtype == object and any(isinstance(x, (bool, np.bool_)) for x in raw_arr):
+            raise ValueError("OSC action must not contain boolean values")
         arr = np.asarray(raw_arr, dtype=np.float64).copy()
         if not np.all(np.isfinite(arr)):
             raise ValueError("OSC action must be a finite 7-element vector")
@@ -709,7 +713,9 @@ class SafetyGate:
 
     def check_force(self, ee_force_norm: float) -> SafetyError | None:
         """Fail-closed check on end-effector force magnitude."""
-        if isinstance(ee_force_norm, bool) or not isinstance(ee_force_norm, numbers.Real):
+        if isinstance(ee_force_norm, (bool, np.bool_)) or not isinstance(
+            ee_force_norm, numbers.Real
+        ):
             return SafetyError(
                 code="FORCE_LIMIT_EXCEEDED",
                 message=f"Invalid non-numeric end-effector force reading: {type(ee_force_norm).__name__}.",
