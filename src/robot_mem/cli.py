@@ -20,7 +20,9 @@ from robot_mem.planner.providers import (
 )
 from robot_mem.planner.system2 import EpisodeTrace, System2Planner, run_episode
 
-_MACOS_ALLOWED_SYSTEM_SYMLINKS: frozenset[Path] = frozenset({Path("/tmp"), Path("/var")})
+_MACOS_ALLOWED_SYSTEM_SYMLINKS: frozenset[Path] = frozenset(
+    {Path("/tmp"), Path("/var"), Path("/etc")}
+)
 
 
 def prepare_output_dir(raw_output_dir: str | Path) -> Path:
@@ -56,6 +58,10 @@ def prepare_output_dir(raw_output_dir: str | Path) -> Path:
     resolved_root = abs_unnormalized.resolve()
     if not resolved_root.is_dir():
         raise ValueError(f"Resolved output_dir is not a directory: {resolved_root}")
+    if resolved_root in {Path("/tmp"), Path("/private/tmp")}:
+        raise ValueError(
+            "Refusing bare /tmp as output_dir; specify a dedicated subdirectory such as /tmp/robot_phase1"
+        )
     return resolved_root
 
 
@@ -96,13 +102,15 @@ def _init_empty_jsonl(jsonl_path: Path) -> None:
     flags = os.O_WRONLY | os.O_CREAT
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    fd = os.open(str(jsonl_path), flags, 0o644)
+    fd = os.open(str(jsonl_path), flags, 0o600)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
             raise ValueError(
                 f"Refusing non-regular or hard-linked JSONL file (nlink={st.st_nlink}): {jsonl_path}"
             )
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
         os.ftruncate(fd, 0)
     finally:
         os.close(fd)

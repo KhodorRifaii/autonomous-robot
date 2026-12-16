@@ -419,3 +419,145 @@ def test_end_to_end_mock_episode_succeeds_with_jsonl_and_mp4(tmp_path: Path) -> 
     finally:
         reader.close()
     assert len(frames) > 10
+
+
+def test_security_and_qa_regressions(tmp_path: Path) -> None:
+    import stat
+
+    from robot_mem.planner import (
+        EpisodeStepLog,
+        EpisodeTrace,
+        ProviderError,
+        build_system_prompt,
+        extract_json_object,
+    )
+    from robot_mem.planner.system2 import _append_jsonl_line
+
+    # 1. Ultron #1 + Rami #2: provider model validation + Gemini models/ normalization + no redirects
+    for bad_gemini in ("../../v1/files?foo=bar#", "gemini/flash", "bad model", "bad\nmodel"):
+        with pytest.raises(ValueError):
+            GeminiProvider(model=bad_gemini, api_key="test-key")
+
+    for bad_groq in ("../secret", "/leading", "trailing/", "a//b", "bad model"):
+        with pytest.raises(ValueError):
+            GroqProvider(model=bad_groq, api_key="test-key")
+
+    for bad_mlx in ("../escape", "bad\x00model", "bad model", "bad\nmodel"):
+        with pytest.raises(ValueError):
+            MlxVlmProvider(model=bad_mlx)
+
+    seen_urls: list[str] = []
+
+    def _gemini_norm_handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": '{"skill":"grasp","target":"red_cube"}'}]}}]},
+        )
+
+    g_norm = GeminiProvider(
+        model="models/gemini-3.5-flash-lite",
+        api_key="AIzaNORM_TEST_KEY_1234567890",
+        transport=httpx.MockTransport(_gemini_norm_handler),
+    )
+    assert g_norm.model == "gemini-3.5-flash-lite"
+    asyncio.run(g_norm.generate_json("Return JSON.", "{}"))
+    assert seen_urls == [
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
+    ]
+
+    # Redirect (302) must NOT be followed
+    redirect_calls = 0
+
+    def _redirect_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal redirect_calls
+        redirect_calls += 1
+        return httpx.Response(302, headers={"Location": "https://evil.example/steal"})
+
+    g_redir = GeminiProvider(
+        api_key="AIzaREDIR_TEST_KEY_1234567890",
+        max_retries=0,
+        transport=httpx.MockTransport(_redirect_handler),
+    )
+    with pytest.raises(ProviderError):
+        asyncio.run(g_redir.generate_json("Return JSON.", "{}"))
+    assert redirect_calls == 1
+
+    # 2. Ultron #2: deeply nested JSON raises ValueError, never unhandled RecursionError
+    deep_json = '{"a":' * 1500 + "1" + "}" * 1500
+    with pytest.raises(ValueError):
+        extract_json_object(deep_json)
+
+    # 3. Ultron #3: scrub secrets BEFORE slicing response body (key starting at offset 290) + surrogates/CRLF
+    from robot_mem.planner.providers import _scrub_secrets
+
+    secret = "AIzaOFFSET_290_SECRET_KEY_ABCDEF123456"
+    body_at_290 = ("x" * 290) + secret + "\r\ninjected"
+
+    def _leak_at_290(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, text=body_at_290)
+
+    g_scrub = GeminiProvider(
+        api_key=secret,
+        max_retries=0,
+        transport=httpx.MockTransport(_leak_at_290),
+    )
+    with pytest.raises(ProviderAuthError) as exc_info:
+        asyncio.run(g_scrub.generate_json("Return JSON.", "{}"))
+    err_msg = str(exc_info.value)
+    assert "AIzaOFFSET" not in err_msg
+    assert "\r" not in err_msg and "\n" not in err_msg
+    scrubbed_surrogate = _scrub_secrets(f"bad\ud800\r\n{secret}", (secret,))
+    assert "AIzaOFFSET" not in scrubbed_surrogate
+    assert "\r" not in scrubbed_surrogate and "\n" not in scrubbed_surrogate
+    scrubbed_surrogate.encode("utf-8")
+
+    # 4. Ultron #4: _append_jsonl_line rejects parent symlink even when root_dir is None & uses 0o600
+    real_parent = tmp_path / "real_parent"
+    real_parent.mkdir()
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(real_parent)
+    with pytest.raises(ValueError, match="symlink"):
+        _append_jsonl_line(sym_parent / "out.jsonl", {"ok": True}, root_dir=None)
+
+    ok_jsonl = tmp_path / "secure.jsonl"
+    _append_jsonl_line(ok_jsonl, {"ok": True}, root_dir=None)
+    assert stat.S_IMODE(ok_jsonl.stat().st_mode) == 0o600
+
+    # 5. Rami #1: ProviderError with lone UTF-16 surrogate produces JSON-serializable EpisodeTrace
+    class _SurrogateErrProvider:
+        name = "surrogate"
+        model = "s-1"
+
+        async def generate_json(
+            self, system_prompt: str, user_payload: str, image_rgb: np.ndarray | None = None
+        ) -> tuple[str, dict[str, Any]]:
+            raise ProviderError("upstream failed with \ud800 surrogate", provider=self.name)
+
+    adapter = SimAdapter(viewer=False, camera_height=120, camera_width=160)
+    trace = asyncio.run(
+        run_episode(adapter, System2Planner(_SurrogateErrProvider()), seed=0, max_steps=2, close_adapter=True)
+    )
+    dumped = trace.model_dump_json()
+    assert "\ud800" not in dumped
+    assert trace.error is not None
+
+    # EpisodeStepLog / EpisodeTrace reject NaN/Inf
+    with pytest.raises(ValueError):
+        EpisodeTrace(
+            seed=0,
+            scene_id="s",
+            task_success=False,
+            steps_executed=0,
+            safety_violations=0,
+            total_planner_latency_ms=float("nan"),
+            avg_planner_latency_ms=0.0,
+            providers_used=[],
+            steps=[],
+        )
+    assert EpisodeStepLog.model_config.get("allow_inf_nan") is False
+
+    # 6. Ultron #5: prompt contains untrusted observation boundary rule
+    prompt = build_system_prompt()
+    assert "untrusted" in prompt.lower()
+

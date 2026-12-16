@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import platform
 import re
 import stat
 from pathlib import Path
@@ -34,6 +35,30 @@ _MAX_RAW_OUTPUT_CHARS = 65_536
 _FAILED_STATUSES: frozenset[str] = frozenset(
     {"REJECTED_BY_SAFETY", "EXECUTION_FAILED", "TIMEOUT"}
 )
+_MACOS_ALLOWED_SYSTEM_SYMLINKS: frozenset[Path] = frozenset(
+    {Path("/tmp"), Path("/var"), Path("/etc")}
+)
+
+
+def _sanitize_utf8_str(text: str) -> str:
+    """Replace lone UTF-16 surrogates so strict UTF-8 / JSON serialization never fails."""
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _sanitize_utf8_value(value: Any) -> Any:
+    """Recursively sanitize strings inside metadata dicts/lists against lone surrogates."""
+    if isinstance(value, str):
+        return _sanitize_utf8_str(value)
+    if isinstance(value, dict):
+        return {
+            (_sanitize_utf8_str(k) if isinstance(k, str) else k): _sanitize_utf8_value(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_sanitize_utf8_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_utf8_value(item) for item in value)
+    return value
 
 
 class PlannerError(RuntimeError):
@@ -85,8 +110,8 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
 
     try:
         parsed = json.loads(candidate, parse_constant=_reject_json_constant)
-    except ValueError as err:
-        raise ValueError(f"Invalid strict JSON output: {err}") from err
+    except (ValueError, RecursionError) as err:
+        raise ValueError(f"Invalid or excessively nested JSON output: {err}") from err
 
     if not isinstance(parsed, dict):
         raise ValueError(f"Expected top-level JSON object, got {type(parsed).__name__}")
@@ -96,7 +121,7 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
 class EpisodeStepLog(BaseModel):
     """Structured per-step trace written to JSONL and retained in EpisodeTrace."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     seed: int
     step_index: int
@@ -110,7 +135,7 @@ class EpisodeStepLog(BaseModel):
 class EpisodeTrace(BaseModel):
     """Summary and per-step trace of one headless System-2 + System-1 episode."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     seed: int
     scene_id: str
@@ -251,16 +276,35 @@ def _append_jsonl_line(
     *,
     root_dir: Path | None = None,
 ) -> None:
-    """Append one strict JSON line safely, refusing symlinks and root escapes."""
+    """Append one strict JSON line safely, refusing symlinks, hard links, and root escapes."""
     raw = str(jsonl_path)
     if not raw or "\x00" in raw:
         raise ValueError("jsonl_path must be a non-empty path without null bytes")
     if ".." in jsonl_path.parts:
         raise ValueError("jsonl_path must not contain parent-directory traversal ('..')")
-    if jsonl_path.is_symlink():
+
+    abs_unnormalized = jsonl_path if jsonl_path.is_absolute() else (Path.cwd() / jsonl_path)
+    is_darwin = platform.system() == "Darwin"
+
+    # Walk every parent directory component to reject user-controlled symlinks even when root_dir is None.
+    parent_unnormalized = abs_unnormalized.parent
+    current = Path(parent_unnormalized.anchor) if parent_unnormalized.anchor else Path("/")
+    parent_parts = (
+        parent_unnormalized.parts[1:] if parent_unnormalized.anchor else parent_unnormalized.parts
+    )
+    for part in parent_parts:
+        current = current / part
+        if current.is_symlink():
+            if is_darwin and current in _MACOS_ALLOWED_SYSTEM_SYMLINKS and current != parent_unnormalized:
+                continue
+            raise ValueError(f"Refusing symlinked parent directory for JSONL path: {current}")
+        if current.exists() and not current.is_dir():
+            raise ValueError(f"JSONL parent path component is not a directory: {current}")
+
+    if abs_unnormalized.is_symlink():
         raise ValueError(f"Refusing to write to symlinked JSONL path: {jsonl_path}")
 
-    resolved = jsonl_path.resolve()
+    resolved = abs_unnormalized.resolve()
     if root_dir is not None:
         resolved_root = root_dir.resolve()
         try:
@@ -275,7 +319,7 @@ def _append_jsonl_line(
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    fd = os.open(str(resolved), flags, 0o644)
+    fd = os.open(str(resolved), flags, 0o600)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
@@ -364,7 +408,7 @@ async def run_episode(
             except asyncio.CancelledError:
                 raise
             except (PlannerError, ProviderError) as exc:
-                episode_error = str(exc)
+                episode_error = _sanitize_utf8_str(str(exc))
                 err_step = EpisodeStepLog(
                     seed=seed,
                     step_index=step_idx,
@@ -381,9 +425,12 @@ async def run_episode(
                     )
                 break
 
+            provider_meta = _sanitize_utf8_value(provider_meta)
             planner_calls += 1
             total_latency_ms += float(provider_meta.get("latency_ms", 0.0) or 0.0)
-            prov_tag = f"{provider_meta.get('provider', 'unknown')}:{provider_meta.get('model', 'unknown')}"
+            prov_tag = _sanitize_utf8_str(
+                f"{provider_meta.get('provider', 'unknown')}:{provider_meta.get('model', 'unknown')}"
+            )
             if prov_tag not in providers_used:
                 providers_used.append(prov_tag)
 

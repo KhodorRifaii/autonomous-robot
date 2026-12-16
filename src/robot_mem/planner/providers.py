@@ -57,6 +57,58 @@ _GROQ_REASONING_PREFIXES: tuple[str, ...] = (
     "openai/gpt-oss",
 )
 
+_GEMINI_MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", re.ASCII)
+_GROQ_MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}", re.ASCII)
+
+
+def _validate_gemini_model(raw_model: str) -> str:
+    candidate = raw_model.strip()
+    if candidate.startswith("models/"):
+        candidate = candidate[len("models/") :]
+    if not candidate or ".." in candidate or not _GEMINI_MODEL_RE.fullmatch(candidate):
+        raise ValueError(
+            f"Invalid Gemini model ID {raw_model!r}: expected '[models/]<id>' matching "
+            "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ without '..'."
+        )
+    return candidate
+
+
+def _validate_groq_model(raw_model: str) -> str:
+    candidate = raw_model.strip()
+    if (
+        not candidate
+        or ".." in candidate
+        or "//" in candidate
+        or candidate.startswith("/")
+        or candidate.endswith("/")
+        or not _GROQ_MODEL_RE.fullmatch(candidate)
+    ):
+        raise ValueError(
+            f"Invalid Groq model ID {raw_model!r}: expected ^[A-Za-z0-9][A-Za-z0-9._/-]{{0,127}}$ "
+            "without '..', '//', or leading/trailing '/'."
+        )
+    return candidate
+
+
+def _validate_mlx_model(raw_model: str) -> str:
+    candidate = raw_model.strip()
+    if (
+        not candidate
+        or len(candidate) > 256
+        or ".." in candidate
+        or "\x00" in candidate
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in candidate)
+    ):
+        raise ValueError(
+            f"Invalid mlx_vlm model ID {raw_model!r}: must be 1..256 printable non-whitespace "
+            "characters without '..' or control characters."
+        )
+    try:
+        candidate.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("Invalid mlx_vlm model ID: contains lone UTF-16 surrogates") from exc
+    return candidate
+
 
 class ProviderError(RuntimeError):
     """Base error raised by a PlannerProvider."""
@@ -120,14 +172,14 @@ def _validate_max_retries(max_retries: int) -> int:
 
 
 def _scrub_secrets(text: str, secrets: Sequence[str] = ()) -> str:
-    """Remove explicit API keys and common credential token patterns from text."""
-    out = text
+    """Sanitize UTF-8 surrogates/newlines and remove explicit keys and credential patterns."""
+    out = text.encode("utf-8", errors="replace").decode("utf-8")
     for secret in secrets:
         if secret:
             out = out.replace(secret, "[REDACTED]")
     for pat in _SECRET_PATTERNS:
         out = pat.sub("[REDACTED]", out)
-    return out
+    return out.replace("\r", " ").replace("\n", " ")
 
 
 def _encode_image_jpeg_b64(image_rgb: np.ndarray, *, quality: int = 85) -> str:
@@ -223,7 +275,11 @@ async def _post_json_with_retries(
     timeout = httpx.Timeout(timeout_s)
     last_exc: ProviderError | None = None
 
-    async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:
+    async with httpx.AsyncClient(
+        timeout=timeout,
+        transport=transport,
+        follow_redirects=False,
+    ) as client:
         for attempt in range(max_retries + 1):
             try:
                 resp = await asyncio.wait_for(
@@ -284,7 +340,7 @@ async def _post_json_with_retries(
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 return data, latency_ms
 
-            snippet = _scrub_secrets(resp.text[:300], secrets)
+            snippet = _scrub_secrets(resp.text[:4096], secrets)[:300]
             if status in (401, 403) or (
                 provider_name == "gemini" and status == 400 and _is_google_invalid_key_400(resp.text)
             ):
@@ -365,9 +421,8 @@ class GeminiProvider:
         transport: httpx.AsyncBaseTransport | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
-        self.model = (model or os.environ.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL).strip()
-        if not self.model:
-            raise ValueError("Gemini model ID must be a non-empty string")
+        raw_model = model if model is not None else (os.environ.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL)
+        self.model = _validate_gemini_model(raw_model)
         self._api_key = api_key if api_key is not None else os.environ.get("GEMINI_API_KEY", "")
         self.timeout_s = _validate_timeout(timeout_s)
         self.max_retries = _validate_max_retries(max_retries)
@@ -493,9 +548,8 @@ class GroqProvider:
         transport: httpx.AsyncBaseTransport | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
-        self.model = (model or os.environ.get("GROQ_MODEL") or DEFAULT_GROQ_MODEL).strip()
-        if not self.model:
-            raise ValueError("Groq model ID must be a non-empty string")
+        raw_model = model if model is not None else (os.environ.get("GROQ_MODEL") or DEFAULT_GROQ_MODEL)
+        self.model = _validate_groq_model(raw_model)
         self._api_key = api_key if api_key is not None else os.environ.get("GROQ_API_KEY", "")
         self.timeout_s = _validate_timeout(timeout_s)
         self.max_retries = _validate_max_retries(max_retries)
@@ -617,9 +671,8 @@ class MlxVlmProvider:
         timeout_s: float = 30.0,
         max_tokens: int = 256,
     ) -> None:
-        self.model = (model or os.environ.get("MLX_VLM_MODEL") or DEFAULT_MLX_MODEL).strip()
-        if not self.model:
-            raise ValueError("mlx_vlm model ID must be a non-empty string")
+        raw_model = model if model is not None else (os.environ.get("MLX_VLM_MODEL") or DEFAULT_MLX_MODEL)
+        self.model = _validate_mlx_model(raw_model)
         self.timeout_s = _validate_timeout(timeout_s)
         if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
             raise ValueError("max_tokens must be a positive integer")
