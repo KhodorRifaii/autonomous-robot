@@ -1,4 +1,4 @@
-"""Minimal smoke tests for Module 1 (contracts, SafetyGate, SimAdapter, recorder)."""
+"""Focused smoke & security regression tests for Module 1."""
 
 from __future__ import annotations
 
@@ -6,15 +6,19 @@ import json
 from pathlib import Path
 
 import imageio
+import numpy as np
 import pytest
+from pydantic import BaseModel, ValidationError
 
 from robot_mem.contracts import (
     GraspCall,
     MoveToCall,
     PlaceCall,
+    PushAsideCall,
     RobotEnvAdapter,
+    SkillResult,
 )
-from robot_mem.sim import RolloutRecorder, SimAdapter
+from robot_mem.sim import RolloutRecorder, SafetyGate, SimAdapter
 
 
 @pytest.fixture(scope="module")
@@ -35,6 +39,8 @@ def test_deterministic_seed_reset_and_json_contract(adapter: SimAdapter) -> None
     assert s1.objects["red_cube"].quat_xyzw == s2.objects["red_cube"].quat_xyzw
     assert s1.objects["red_cube"].pos_xyz != s3.objects["red_cube"].pos_xyz
     assert "table" in s1.objects["red_cube"].contact_with
+    assert s1.objects["red_cube"].movable is True
+    assert s1.objects["bin"].movable is False
 
     # SceneState must be 100% JSON-serializable geometric + contact truth
     dumped = json.loads(s1.model_dump_json())
@@ -60,7 +66,7 @@ def test_safety_gate_rejections(adapter: SimAdapter) -> None:
     adapter.reset(seed=0)
     steps_before = adapter.get_scene_state().sim_steps
 
-    # 1. RAW_CONTROL_FORBIDDEN (top-level and nested)
+    # 1. RAW_CONTROL_FORBIDDEN (top-level, nested, homoglyph, invisible Cf, nested BaseModel)
     r_raw = adapter.execute_skill(
         {"skill": "move_to", "target_xyz": [0.0, 0.0, 1.0], "ctrl": [0.0] * 7}
     )
@@ -79,6 +85,31 @@ def test_safety_gate_rejections(adapter: SimAdapter) -> None:
     assert r_nested.safety_error is not None
     assert r_nested.safety_error.code == "RAW_CONTROL_FORBIDDEN"
 
+    # Fullwidth homoglyph '\uff43\uff54\uff52\uff4c' ("ctrl") and zero-width space '\u200b'
+    r_homoglyph = adapter.execute_skill(
+        {"skill": "move_to", "target_xyz": [0.0, 0.0, 1.0], "\uff43\uff54\uff52\uff4c": [1.0]}
+    )
+    assert r_homoglyph.status == "REJECTED_BY_SAFETY"
+    assert r_homoglyph.safety_error is not None
+    assert r_homoglyph.safety_error.code == "RAW_CONTROL_FORBIDDEN"
+
+    r_cf = adapter.execute_skill(
+        {"skill": "move_to", "target_xyz": [0.0, 0.0, 1.0], "\u200bqfrc_applied": [1.0]}
+    )
+    assert r_cf.status == "REJECTED_BY_SAFETY"
+    assert r_cf.safety_error is not None
+    assert r_cf.safety_error.code == "RAW_CONTROL_FORBIDDEN"
+
+    class _NestedPayload(BaseModel):
+        gripper_ctrl: float = 1.0
+
+    r_model_nested = adapter.execute_skill(
+        {"skill": "move_to", "target_xyz": [0.0, 0.0, 1.0], "nested": _NestedPayload()}
+    )
+    assert r_model_nested.status == "REJECTED_BY_SAFETY"
+    assert r_model_nested.safety_error is not None
+    assert r_model_nested.safety_error.code == "RAW_CONTROL_FORBIDDEN"
+
     # 2. UNKNOWN_SKILL
     r_unknown = adapter.execute_skill({"skill": "fly_away", "target": "red_cube"})
     assert r_unknown.status == "REJECTED_BY_SAFETY"
@@ -86,7 +117,7 @@ def test_safety_gate_rejections(adapter: SimAdapter) -> None:
     assert r_unknown.safety_error is not None
     assert r_unknown.safety_error.code == "UNKNOWN_SKILL"
 
-    # 3. SCHEMA_INVALID for NaN (and SkillResult remains valid JSON)
+    # 3. SCHEMA_INVALID for NaN, huge int overflow (10**400), lone surrogate (\ud800), 10**5000 int
     r_nan = adapter.execute_skill(
         {"skill": "move_to", "target_xyz": [float("nan"), 0.0, 1.0]}
     )
@@ -97,6 +128,25 @@ def test_safety_gate_rejections(adapter: SimAdapter) -> None:
     assert r_nan.safety_error.code == "SCHEMA_INVALID"
     json.loads(r_nan.model_dump_json())
 
+    r_overflow = adapter.execute_skill(
+        {"skill": "move_to", "target_xyz": [10**400, 0.0, 1.0]}
+    )
+    assert r_overflow.status == "REJECTED_BY_SAFETY"
+    assert r_overflow.skill is None
+    assert r_overflow.safety_error is not None
+    assert r_overflow.safety_error.code == "SCHEMA_INVALID"
+    json.loads(r_overflow.model_dump_json())
+
+    r_surrogate = adapter.execute_skill(
+        {"skill": "move_to", "target_xyz": [0.0, 0.0, 1.0], "\ud800key": "\ud800val", "big": 10**5000}
+    )
+    assert r_surrogate.status == "REJECTED_BY_SAFETY"
+    assert r_surrogate.skill is None
+    assert r_surrogate.safety_error is not None
+    assert r_surrogate.safety_error.code == "SCHEMA_INVALID"
+    parsed_json = json.loads(r_surrogate.model_dump_json())
+    assert parsed_json["raw_call"]["big"] == "<int-out-of-range>"
+
     # 4. OUT_OF_WORKSPACE
     r_oob = adapter.execute_skill(MoveToCall(target_xyz=(0.95, 0.0, 1.0)))
     assert r_oob.status == "REJECTED_BY_SAFETY"
@@ -105,7 +155,7 @@ def test_safety_gate_rejections(adapter: SimAdapter) -> None:
     assert r_oob.safety_error.bounds is not None
     assert set(r_oob.safety_error.bounds.keys()) == {"x", "y", "z"}
 
-    # 5. VELOCITY_LIMIT_EXCEEDED & PARAM_OUT_OF_BOUNDS
+    # 5. VELOCITY_LIMIT_EXCEEDED & PARAM_OUT_OF_BOUNDS (including zero-vector push_aside)
     r_vel = adapter.execute_skill(
         {"skill": "push_aside", "target": "red_cube", "dx": 0.05, "dy": 0.0, "speed_scale": 0.95}
     )
@@ -120,27 +170,146 @@ def test_safety_gate_rejections(adapter: SimAdapter) -> None:
     assert r_param.safety_error.code == "PARAM_OUT_OF_BOUNDS"
     assert r_param.safety_error.bounds == {"z_offset": [-0.03, 0.05]}
 
+    r_zero_push = adapter.execute_skill(PushAsideCall(target="red_cube", dx=0.0, dy=0.0))
+    assert r_zero_push.status == "REJECTED_BY_SAFETY"
+    assert r_zero_push.safety_error is not None
+    assert r_zero_push.safety_error.code == "PARAM_OUT_OF_BOUNDS"
+
     # 6. OBJECT_NOT_FOUND
     r_missing = adapter.execute_skill(GraspCall(target="missing_cube"))
     assert r_missing.status == "REJECTED_BY_SAFETY"
     assert r_missing.safety_error is not None
     assert r_missing.safety_error.code == "OBJECT_NOT_FOUND"
 
-    # 7. PRECONDITION_FAILED for place when gripper is empty
+    # 7. PRECONDITION_FAILED: place when empty, grasp/push immovable static bin
     r_place_empty = adapter.execute_skill(PlaceCall(destination="bin"))
     assert r_place_empty.status == "REJECTED_BY_SAFETY"
     assert r_place_empty.safety_error is not None
     assert r_place_empty.safety_error.code == "PRECONDITION_FAILED"
 
+    r_grasp_bin = adapter.execute_skill(GraspCall(target="bin"))
+    assert r_grasp_bin.status == "REJECTED_BY_SAFETY"
+    assert r_grasp_bin.safety_error is not None
+    assert r_grasp_bin.safety_error.code == "PRECONDITION_FAILED"
+
+    r_push_bin = adapter.execute_skill(PushAsideCall(target="bin", dx=0.05, dy=0.0))
+    assert r_push_bin.status == "REJECTED_BY_SAFETY"
+    assert r_push_bin.safety_error is not None
+    assert r_push_bin.safety_error.code == "PRECONDITION_FAILED"
+
     # Zero physics steps may run for rejected calls
     assert adapter.get_scene_state().sim_steps == steps_before
+
+
+def test_safety_gate_workspace_ceiling_and_runtime_guards() -> None:
+    # Tight z_max=0.92: PlaceCall including held_half_z must be rejected if it exceeds ceiling,
+    # and grasp/move_to runtime steps must never push EE above z_max once inside workspace.
+    tight_gate = SafetyGate(
+        workspace_bounds={"x": [-0.30, 0.30], "y": [-0.35, 0.35], "z": [0.80, 0.92]}
+    )
+    # Direct unit checks on clamp_action / check_force bool & negative rejection
+    with pytest.raises(ValueError):
+        tight_gate.clamp_action(np.zeros(7), True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        tight_gate.clamp_action([True, 0, 0, 0, 0, 0, 0], 0.5)  # type: ignore[arg-type]
+    assert tight_gate.check_force(True) is not None  # type: ignore[arg-type]
+    assert tight_gate.check_force(-1.0) is not None
+
+    with SimAdapter(safety_gate=tight_gate, camera_height=120, camera_width=160) as sim:
+        sim.reset(seed=0)
+        # First move inside the tight workspace ceiling (down from home z~1.018 to 0.89)
+        r_down = sim.execute_skill(MoveToCall(target_xyz=(0.0, 0.0, 0.89)))
+        assert r_down.ok
+        assert r_down.state_after.robot.ee_xyz[2] <= 0.925
+
+        # Grasp cube under tight z_max=0.92 -> lift must stay strictly within z_max on every step
+        max_ee_z = [0.0]
+        orig_step = sim._step_checked
+
+        def _tracked_step(action: np.ndarray, speed: float):
+            err = orig_step(action, speed)
+            z = float(sim._env.get_ee_pose()[0][2])
+            if z > max_ee_z[0]:
+                max_ee_z[0] = z
+            return err
+
+        sim._step_checked = _tracked_step  # type: ignore[method-assign]
+        try:
+            r_grasp = sim.execute_skill(GraspCall(target="red_cube"))
+        finally:
+            sim._step_checked = orig_step  # type: ignore[method-assign]
+
+        assert r_grasp.ok
+        assert max_ee_z[0] <= 0.92
+        assert r_grasp.state_after.robot.ee_xyz[2] <= 0.92
+
+        # While holding red_cube, push_aside must be rejected (holding != None)
+        r_push_hold = sim.execute_skill(PushAsideCall(target="red_cube", dx=0.05, dy=0.0))
+        assert r_push_hold.status == "REJECTED_BY_SAFETY"
+        assert r_push_hold.safety_error is not None
+        assert r_push_hold.safety_error.code == "PRECONDITION_FAILED"
+
+        # PlaceCall with surface_z=0.808 + release_height=0.10 + held_half_z=0.022 = 0.930 > 0.92
+        r_place_hi = sim.execute_skill(PlaceCall(destination="bin", release_height=0.10))
+        assert r_place_hi.status == "REJECTED_BY_SAFETY"
+        assert r_place_hi.safety_error is not None
+        assert r_place_hi.safety_error.code == "OUT_OF_WORKSPACE"
+
+
+def test_recorder_and_keyframe_path_hardening(tmp_path: Path, adapter: SimAdapter) -> None:
+    with pytest.raises(ValueError):
+        RolloutRecorder(tmp_path / "../escape.mp4")
+    with pytest.raises(ValueError):
+        RolloutRecorder(tmp_path / "out.mp4", root_dir=tmp_path / "sub")
+    with pytest.raises(ValueError):
+        RolloutRecorder(tmp_path / "-flag.mp4")
+    with pytest.raises(ValueError):
+        RolloutRecorder(tmp_path / "bad.avi")
+    with pytest.raises(ValueError):
+        RolloutRecorder("bad\x00name.mp4")
+    with pytest.raises(ValueError):
+        RolloutRecorder(tmp_path / "ok.mp4", fps=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        RolloutRecorder(tmp_path / "ok.mp4", capture_every=False)  # type: ignore[arg-type]
+
+    # Valid contained path succeeds construction & close
+    rec = RolloutRecorder("rollout.mp4", root_dir=tmp_path)
+    assert rec.output_path == (tmp_path / "rollout.mp4").resolve()
+    rec.close()
+
+    # SkillResult.keyframe_path rejects traversal and null bytes
+    state = adapter.reset(seed=0)
+    with pytest.raises(ValidationError):
+        SkillResult(
+            ok=True,
+            skill=None,
+            status="SUCCESS",
+            verifier_signal="ok",
+            steps_taken=0,
+            duration_ms=1.0,
+            state_after=state,
+            task_success=False,
+            keyframe_path="../secret.png",
+        )
+    with pytest.raises(ValidationError):
+        SkillResult(
+            ok=True,
+            skill=None,
+            status="SUCCESS",
+            verifier_signal="ok",
+            steps_taken=0,
+            duration_ms=1.0,
+            state_after=state,
+            task_success=False,
+            keyframe_path="frame\x00.png",
+        )
 
 
 def test_scripted_pick_and_place_with_mp4_recording(
     adapter: SimAdapter, tmp_path: Path
 ) -> None:
     mp4_path = tmp_path / "m1_smoke_rollout.mp4"
-    with RolloutRecorder(mp4_path, fps=20, capture_every=2) as recorder:
+    with RolloutRecorder(mp4_path, fps=20, capture_every=2, root_dir=tmp_path) as recorder:
         adapter.attach_recorder(recorder)
         try:
             adapter.reset(seed=0)

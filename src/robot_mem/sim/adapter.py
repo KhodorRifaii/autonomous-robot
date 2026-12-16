@@ -56,6 +56,7 @@ class SimAdapter:
         self,
         *,
         viewer: bool = False,
+        viewer_realtime: bool = False,
         control_freq: int = 20,
         camera_height: int = 240,
         camera_width: int = 320,
@@ -66,6 +67,7 @@ class SimAdapter:
     ) -> None:
         self._env = TabletopPickPlaceEnv(
             viewer=viewer,
+            viewer_realtime=viewer_realtime,
             control_freq=control_freq,
             camera_height=camera_height,
             camera_width=camera_width,
@@ -81,6 +83,12 @@ class SimAdapter:
         self._step = 0
         self._sim_steps = 0
         self._record_counter = 0
+
+    def is_viewer_running(self) -> bool:
+        """Return True while the interactive 3D viewer window remains open."""
+        if self._closed:
+            return False
+        return self._env.is_viewer_running()
 
     def attach_recorder(self, recorder: RolloutRecorder | None) -> None:
         """Attach or detach a RolloutRecorder for automatic frame capture during skills."""
@@ -126,6 +134,7 @@ class SimAdapter:
                 bbox_xyz=self._env.object_bboxes[name],
                 in_gripper=in_gripper,
                 contact_with=contacts.get(name, []),
+                movable=self._env.is_object_movable(name),
             )
 
         ee_pos, ee_quat_xyzw, _ = self._env.get_ee_pose()
@@ -162,8 +171,10 @@ class SimAdapter:
         )
 
     def _step_checked(self, raw_action: np.ndarray, speed_scale: float) -> SafetyError | None:
-        """Clamp OSC delta via SafetyGate, step physics, record frame, and check force."""
+        """Clamp OSC delta and workspace headroom via SafetyGate, step, record, check force."""
         clamped = self.safety_gate.clamp_action(raw_action, speed_scale)
+        ee_pos, _, _ = self._env.get_ee_pose()
+        clamped = self.safety_gate.clamp_action_to_workspace(clamped, ee_pos)
         self._env.step(clamped)
         self._sim_steps += 1
 
@@ -188,15 +199,34 @@ class SimAdapter:
 
         env_ready = self._initialized and not self._closed
         current_state = self.get_scene_state() if env_ready else None
+        fallback_state = current_state if current_state is not None else _uninitialized_scene_state()
 
-        decision = self.safety_gate.validate(
-            call,
-            current_state,
-            env_initialized=env_ready,
-        )
+        try:
+            decision = self.safety_gate.validate(
+                call,
+                current_state,
+                env_initialized=env_ready,
+            )
+        except Exception as exc:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return SkillResult(
+                ok=False,
+                skill=None,
+                raw_call=None,
+                status="REJECTED_BY_SAFETY",
+                safety_error=SafetyError(
+                    code="SCHEMA_INVALID",
+                    message=f"Safety validation failed closed on unexpected {type(exc).__name__}.",
+                ),
+                verifier_signal="safety_rejected",
+                steps_taken=0,
+                duration_ms=elapsed_ms,
+                state_after=fallback_state,
+                task_success=fallback_state.goal.success,
+            )
+
         if not decision.allowed or decision.skill is None:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            state_after = current_state if current_state is not None else _uninitialized_scene_state()
             return SkillResult(
                 ok=False,
                 skill=decision.skill,
@@ -206,8 +236,8 @@ class SimAdapter:
                 verifier_signal="safety_rejected",
                 steps_taken=0,
                 duration_ms=elapsed_ms,
-                state_after=state_after,
-                task_success=state_after.goal.success,
+                state_after=fallback_state,
+                task_success=fallback_state.goal.success,
             )
 
         assert current_state is not None
@@ -220,6 +250,7 @@ class SimAdapter:
                 parsed_call,
                 current_state.robot.holding,
                 self._step_checked,
+                self.safety_gate.copy_workspace_bounds(),
             )
             if self._recorder is not None:
                 self._recorder.capture(self)
@@ -237,7 +268,7 @@ class SimAdapter:
                 state_after=state_after,
                 task_success=state_after.goal.success,
             )
-        except Exception as exc:
+        except Exception:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             try:
                 state_after = self.get_scene_state()

@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import math
 import numbers
+from pathlib import Path
 from typing import Annotated, Any, Literal, Protocol, Union, runtime_checkable
 
 import numpy as np
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
 _STRICT_MODEL_CONFIG = ConfigDict(extra="forbid", allow_inf_nan=False)
 
@@ -20,7 +21,10 @@ def _validate_finite_float(value: Any) -> float:
     """Ensure numeric values are real numbers (never bool) and finite."""
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         raise ValueError(f"Expected a finite real number, got {type(value).__name__}")
-    out = float(value)
+    try:
+        out = float(value)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(f"Numeric value cannot be represented as a finite float: {exc}") from exc
     if not math.isfinite(out):
         raise ValueError("Non-finite float (NaN or Inf) is not allowed")
     return out
@@ -77,6 +81,7 @@ class ObjectState(BaseModel):
     bbox_xyz: Vec3
     in_gripper: bool
     contact_with: list[StrictStr]
+    movable: bool = True
 
 
 class RobotState(BaseModel):
@@ -197,6 +202,17 @@ class SkillResult(BaseModel):
     state_after: SceneState
     task_success: bool
     keyframe_path: StrictStr | None = None
+
+    @field_validator("keyframe_path")
+    @classmethod
+    def _validate_keyframe_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if "\x00" in value:
+            raise ValueError("keyframe_path must not contain null bytes")
+        if ".." in Path(value).parts:
+            raise ValueError("keyframe_path must not contain parent-directory traversal ('..')")
+        return value
 
 
 @runtime_checkable

@@ -1,13 +1,16 @@
 """Minimal robosuite 1.5.2 Panda tabletop pick-and-place environment (Module 1).
 
-Preserves macOS Darwin CGL <-> Linux EGL parity and exposes Phase-2 perturbation
-hooks (overhead obstacle, custom cube friction, and object nudging).
+Preserves macOS Darwin CGL <-> Linux EGL parity, supports macOS mjpython
+passive 3D viewing without worker-thread NSWindow crashes, and exposes
+Phase-2 perturbation hooks (overhead obstacle, custom cube friction, nudging).
 """
 
 from __future__ import annotations
 
 import os
 import platform
+import sys
+import time
 from typing import Any
 
 import numpy as np
@@ -22,6 +25,7 @@ def _guard_darwin_gl() -> None:
 
 _guard_darwin_gl()
 
+import mujoco  # noqa: E402
 from robosuite.controllers import load_composite_controller_config  # noqa: E402
 from robosuite.environments.manipulation.manipulation_env import ManipulationEnv  # noqa: E402
 from robosuite.models.arenas import TableArena  # noqa: E402
@@ -76,6 +80,7 @@ class TabletopPickPlaceEnv(ManipulationEnv):
         self,
         *,
         viewer: bool = False,
+        viewer_realtime: bool = False,
         control_freq: int = 20,
         horizon: int = 2000,
         camera_names: str | list[str] = "agentview",
@@ -96,6 +101,10 @@ class TabletopPickPlaceEnv(ManipulationEnv):
         self.camera_height = int(camera_height)
         self.camera_width = int(camera_width)
         self._viewer_enabled = bool(viewer)
+        self._viewer_realtime = bool(viewer_realtime)
+        self._darwin_passive_viewer = bool(viewer and sys.platform == "darwin")
+        self._passive_viewer: Any | None = None
+        self._last_sync_time: float | None = None
         self._initial_build_done = False
 
         self.scene_objects: dict[str, BoxObject] = {}
@@ -103,6 +112,13 @@ class TabletopPickPlaceEnv(ManipulationEnv):
         self.object_body_ids: dict[str, int] = {}
         self._geom_to_entity: dict[int, str] = {}
         self.placement_initializer: UniformRandomSampler | None = None
+
+        # On macOS inside mjpython, Python runs on a worker thread while Cocoa reserves
+        # the main thread for mujoco.viewer.launch_passive(). Passing has_renderer=True
+        # or has_offscreen_renderer=True to robosuite invokes GLFW NSWindow init on the
+        # worker thread and crashes AppKit (SIGABRT 134).
+        robosuite_has_renderer = False if self._darwin_passive_viewer else bool(viewer)
+        robosuite_has_offscreen = False if self._darwin_passive_viewer else True
 
         controller_configs = build_default_controller_config()
         super().__init__(
@@ -113,8 +129,8 @@ class TabletopPickPlaceEnv(ManipulationEnv):
             base_types="default",
             initialization_noise=None,
             use_camera_obs=False,
-            has_renderer=viewer,
-            has_offscreen_renderer=True,
+            has_renderer=robosuite_has_renderer,
+            has_offscreen_renderer=robosuite_has_offscreen,
             render_camera="agentview",
             control_freq=control_freq,
             lite_physics=True,
@@ -127,6 +143,43 @@ class TabletopPickPlaceEnv(ManipulationEnv):
             seed=seed,
         )
         self._initial_build_done = True
+
+        if self._darwin_passive_viewer:
+            self._launch_darwin_passive_viewer()
+
+    def _launch_darwin_passive_viewer(self) -> None:
+        """Launch MuJoCo's native main-thread passive viewer under macOS mjpython."""
+        import mujoco.viewer
+
+        viewer = mujoco.viewer.launch_passive(self.sim.model._model, self.sim.data._data)
+        viewer.cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+        viewer.cam.lookat[:] = [0.0, 0.02, 0.86]
+        viewer.cam.distance = 1.35
+        viewer.cam.azimuth = 140.0
+        viewer.cam.elevation = -26.0
+        viewer.sync()
+        self._passive_viewer = viewer
+        self._last_sync_time = time.perf_counter()
+
+    def sync_viewer(self) -> None:
+        """Sync the macOS passive viewer (with optional real-time pacing)."""
+        if self._passive_viewer is None:
+            return
+        if not self._passive_viewer.is_running():
+            return
+        if self._viewer_realtime and self._last_sync_time is not None:
+            dt = 1.0 / float(self.control_freq)
+            elapsed = time.perf_counter() - self._last_sync_time
+            if elapsed < dt:
+                time.sleep(dt - elapsed)
+        self._passive_viewer.sync()
+        self._last_sync_time = time.perf_counter()
+
+    def is_viewer_running(self) -> bool:
+        """Return True if an active interactive viewer window is open."""
+        if self._passive_viewer is not None:
+            return bool(self._passive_viewer.is_running())
+        return bool(self._viewer_enabled)
 
     def _load_model(self) -> None:
         super()._load_model()
@@ -262,12 +315,18 @@ class TabletopPickPlaceEnv(ManipulationEnv):
                         np.concatenate([np.array(obj_pos), np.array(obj_quat)]),
                     )
 
+    def step(self, action: np.ndarray) -> tuple[Any, float, bool, dict[str, Any]]:
+        result = super().step(action)
+        self.sync_viewer()
+        return result
+
     def reset_seed(self, seed: int = 0) -> dict[str, Any]:
         """Deterministically reset robot and objects for a given integer seed."""
         self.rng = np.random.default_rng(int(seed))
         if self.placement_initializer is not None:
             self.placement_initializer.rng = self.rng
         obs = self.reset()
+        self.sync_viewer()
         # Open gripper and settle cube cleanly onto the table surface
         settle_action = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0], dtype=np.float64)
         for _ in range(8):
@@ -312,6 +371,11 @@ class TabletopPickPlaceEnv(ManipulationEnv):
         vel = np.asarray(self.sim.data.get_joint_qvel(obj.joints[0]), dtype=np.float64)
         return vel[:3].copy()
 
+    def is_object_movable(self, name: str) -> bool:
+        """Return True iff the named object has a free/movable joint (not a static fixture)."""
+        obj = self.scene_objects.get(name)
+        return bool(obj is not None and obj.joints)
+
     def is_object_grasped(self, name: str) -> bool:
         """Check whether the Panda gripper holds ``name`` securely."""
         obj = self.scene_objects.get(name)
@@ -352,6 +416,7 @@ class TabletopPickPlaceEnv(ManipulationEnv):
         qpos[:3] += delta
         self.sim.data.set_joint_qpos(obj.joints[0], qpos)
         self.sim.forward()
+        self.sync_viewer()
 
     def render_camera_rgb(
         self,
@@ -360,11 +425,26 @@ class TabletopPickPlaceEnv(ManipulationEnv):
         height: int | None = None,
     ) -> np.ndarray:
         """Render an upright (H, W, 3) uint8 RGB image from the named camera."""
+        if self._darwin_passive_viewer or not self.has_offscreen_renderer:
+            raise RuntimeError(
+                "Offscreen RGB rendering (render_rgb) is disabled while viewer=True on "
+                "macOS mjpython to avoid Cocoa worker-thread NSWindow crashes. Use "
+                "viewer=False under '.venv/bin/python' for headless RGB/MP4 rendering."
+            )
         w = int(width or self.camera_width)
         h = int(height or self.camera_height)
         frame = self.sim.render(width=w, height=h, camera_name=camera)
         # robosuite uses OpenGL bottom-up image convention; flip to standard top-down RGB.
         return np.ascontiguousarray(frame[::-1], dtype=np.uint8)
+
+    def close(self) -> None:
+        """Close passive viewer (if any) and MuJoCo/OpenGL contexts cleanly."""
+        if self._passive_viewer is not None:
+            try:
+                self._passive_viewer.close()
+            finally:
+                self._passive_viewer = None
+        super().close()
 
     def _check_success(self) -> bool:
         """Return True iff red_cube rests strictly inside the bin zone and is not held."""

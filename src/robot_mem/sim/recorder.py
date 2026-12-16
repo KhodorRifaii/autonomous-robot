@@ -11,6 +11,48 @@ import numpy as np
 from robot_mem.contracts import RobotEnvAdapter
 
 
+def _validate_positive_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer (booleans are not allowed)")
+    return value
+
+
+def _validate_output_path(output_path: str | Path, root_dir: str | Path | None) -> Path:
+    if isinstance(output_path, bool) or not isinstance(output_path, (str, Path)):
+        raise ValueError("output_path must be a string or pathlib.Path")
+    raw = str(output_path)
+    if not raw or "\x00" in raw:
+        raise ValueError("output_path must be a non-empty path without null bytes")
+
+    path = Path(raw)
+    if ".." in path.parts:
+        raise ValueError("output_path must not contain parent-directory traversal ('..')")
+    if not path.name or path.name.startswith("-"):
+        raise ValueError("output_path filename must not be empty or start with '-'")
+    if path.suffix.lower() != ".mp4":
+        raise ValueError(f"output_path must end with '.mp4', got {path.suffix!r}")
+
+    if root_dir is not None:
+        if isinstance(root_dir, bool) or not isinstance(root_dir, (str, Path)):
+            raise ValueError("root_dir must be a string or pathlib.Path")
+        raw_root = str(root_dir)
+        if not raw_root or "\x00" in raw_root:
+            raise ValueError("root_dir must be a non-empty path without null bytes")
+        resolved_root = Path(raw_root).resolve()
+        candidate = path.resolve() if path.is_absolute() else (resolved_root / path).resolve()
+        try:
+            candidate.relative_to(resolved_root)
+        except ValueError as exc:
+            raise ValueError(
+                f"output_path '{candidate}' escapes allowed root_dir '{resolved_root}'"
+            ) from exc
+        if candidate == resolved_root:
+            raise ValueError("output_path must point to a file inside root_dir")
+        return candidate
+
+    return path
+
+
 class RolloutRecorder:
     """Captures RGB frames from a RobotEnvAdapter and writes playable H.264 MP4."""
 
@@ -21,15 +63,14 @@ class RolloutRecorder:
         fps: int = 20,
         camera: str = "agentview",
         capture_every: int = 2,
+        root_dir: str | Path | None = None,
     ) -> None:
-        if fps <= 0:
-            raise ValueError("fps must be positive")
-        if capture_every <= 0:
-            raise ValueError("capture_every must be positive")
-        self.output_path = Path(output_path)
-        self.fps = int(fps)
-        self.camera = str(camera)
-        self.capture_every = int(capture_every)
+        self.fps = _validate_positive_int("fps", fps)
+        self.capture_every = _validate_positive_int("capture_every", capture_every)
+        if not isinstance(camera, str) or not camera or "\x00" in camera:
+            raise ValueError("camera must be a non-empty string without null bytes")
+        self.camera = camera
+        self.output_path = _validate_output_path(output_path, root_dir)
         self._writer: Any | None = None
         self._closed = False
         self.frame_count = 0
