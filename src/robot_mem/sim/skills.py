@@ -1,0 +1,597 @@
+"""Deterministic OSC_POSE low-level control primitives (System-1 skills).
+
+Every step executes through ``StepContext.step(action, speed_scale)`` so that
+``SafetyGate.clamp_action``, ``SafetyGate.check_force``, and rollout recording
+are enforced unconditionally on every single ``env.step()``.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Callable
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from robot_mem.contracts import (
+    GraspCall,
+    MoveToCall,
+    PlaceCall,
+    PushAsideCall,
+    SafetyError,
+    SkillCall,
+    SkillStatus,
+)
+from robot_mem.sim.env import BIN_CONTAINMENT_TOL_XY, TabletopPickPlaceEnv
+
+# Canonical Panda top-down orientation (EE +Z pointing straight down -Z_world)
+_R_TOP_DOWN = np.diag([1.0, -1.0, -1.0]).astype(np.float64)
+
+_POS_GAIN = 10.0
+_ORI_GAIN = 2.5
+_POS_TOL = 0.014
+_DESCEND_POS_TOL = 0.012
+
+_BUDGET_MOVE_TO = 120
+_BUDGET_GRASP = 240
+_BUDGET_PLACE = 240
+_BUDGET_PUSH = 240
+
+
+@dataclass(frozen=True)
+class SkillExecutionOutcome:
+    """Internal return record from a System-1 skill executor."""
+
+    ok: bool
+    status: SkillStatus
+    verifier_signal: str
+    steps_taken: int
+    safety_error: SafetyError | None = None
+
+
+class ForceAbortException(Exception):
+    """Raised internally when SafetyGate aborts execution on excess EE force."""
+
+    def __init__(self, error: SafetyError, steps_taken: int) -> None:
+        super().__init__(error.message)
+        self.error = error
+        self.steps_taken = steps_taken
+
+
+class StepContext:
+    """Bounded stepping harness that enforces SafetyGate clamps and force aborts."""
+
+    def __init__(
+        self,
+        env: TabletopPickPlaceEnv,
+        step_fn: Callable[[np.ndarray, float], SafetyError | None],
+        max_steps: int,
+        speed_scale: float,
+    ) -> None:
+        self.env = env
+        self._step_fn = step_fn
+        self.max_steps = int(max_steps)
+        self.speed_scale = float(speed_scale)
+        self.steps_taken = 0
+
+    @property
+    def remaining(self) -> int:
+        return self.max_steps - self.steps_taken
+
+    def step(self, action: np.ndarray) -> bool:
+        """Execute one clamped/force-checked step. Returns False on step budget exhaustion."""
+        if self.steps_taken >= self.max_steps:
+            return False
+        self.steps_taken += 1
+        force_err = self._step_fn(action, self.speed_scale)
+        if force_err is not None:
+            raise ForceAbortException(force_err, self.steps_taken)
+        return True
+
+
+def _target_rotation(yaw_rad: float = 0.0, pitch_deg: float = 0.0) -> np.ndarray:
+    """Build world-frame target EE rotation matrix from yaw and approach pitch."""
+    r_yaw = Rotation.from_euler("z", yaw_rad, degrees=False).as_matrix()
+    r_pitch = Rotation.from_euler("y", pitch_deg, degrees=True).as_matrix()
+    return r_yaw @ r_pitch @ _R_TOP_DOWN
+
+
+def _extract_yaw_rad(quat_xyzw: np.ndarray) -> float:
+    """Extract Z-axis yaw (radians) from an XYZW quaternion, folded to [-pi/4, pi/4]."""
+    euler = Rotation.from_quat(quat_xyzw).as_euler("xyz", degrees=False)
+    yaw = float(euler[2])
+    # A symmetric square cube has 90-deg rotational symmetry; wrap to [-pi/4, pi/4]
+    # so the Panda wrist never rotates excessively.
+    half_turn = math.pi / 2.0
+    yaw = ((yaw + half_turn / 2.0) % half_turn) - half_turn / 2.0
+    return yaw
+
+
+def _compute_pose_action(
+    env: TabletopPickPlaceEnv,
+    target_pos: np.ndarray,
+    target_rot: np.ndarray,
+    gripper_cmd: float,
+    speed_scale: float,
+) -> tuple[np.ndarray, float]:
+    """Compute 7-DoF OSC_POSE delta action toward target pose and return position error."""
+    ee_pos, _, ee_rot = env.get_ee_pose()
+    pos_err = target_pos - ee_pos
+    pos_dist = float(np.linalg.norm(pos_err))
+
+    rot_err_mat = target_rot @ ee_rot.T
+    rotvec_err = Rotation.from_matrix(rot_err_mat).as_rotvec()
+
+    pos_cmd = np.clip(_POS_GAIN * pos_err, -speed_scale, speed_scale)
+    ori_cmd = np.clip(_ORI_GAIN * rotvec_err, -speed_scale, speed_scale)
+    action = np.array(
+        [
+            pos_cmd[0],
+            pos_cmd[1],
+            pos_cmd[2],
+            ori_cmd[0],
+            ori_cmd[1],
+            ori_cmd[2],
+            gripper_cmd,
+        ],
+        dtype=np.float64,
+    )
+    return action, pos_dist
+
+
+def _servo_to_pose(
+    ctx: StepContext,
+    target_pos: np.ndarray,
+    target_rot: np.ndarray,
+    gripper_cmd: float,
+    *,
+    pos_tol: float = _POS_TOL,
+    max_phase_steps: int = 80,
+    abort_if: Callable[[], bool] | None = None,
+) -> tuple[bool, bool]:
+    """Servo EE toward target pose. Returns ``(reached, aborted_by_predicate)``."""
+    for _ in range(max_phase_steps):
+        if abort_if is not None and abort_if():
+            return False, True
+        action, dist = _compute_pose_action(
+            ctx.env, target_pos, target_rot, gripper_cmd, ctx.speed_scale
+        )
+        if dist <= pos_tol:
+            return True, False
+        if not ctx.step(action):
+            return False, False
+    _, final_dist = _compute_pose_action(
+        ctx.env, target_pos, target_rot, gripper_cmd, ctx.speed_scale
+    )
+    return final_dist <= pos_tol * 1.35, False
+
+
+def _hold_gripper(
+    ctx: StepContext,
+    hold_pos: np.ndarray,
+    target_rot: np.ndarray,
+    gripper_cmd: float,
+    steps: int,
+) -> bool:
+    """Hold current pose while actuating gripper for ``steps`` control cycles."""
+    for _ in range(steps):
+        action, _ = _compute_pose_action(
+            ctx.env, hold_pos, target_rot, gripper_cmd, min(ctx.speed_scale, 0.35)
+        )
+        if not ctx.step(action):
+            return False
+    return True
+
+
+def execute_move_to(
+    env: TabletopPickPlaceEnv,
+    call: MoveToCall,
+    step_fn: Callable[[np.ndarray, float], SafetyError | None],
+) -> SkillExecutionOutcome:
+    """Move end-effector smoothly to ``call.target_xyz``."""
+    ctx = StepContext(env, step_fn, _BUDGET_MOVE_TO, call.speed_scale)
+    target_pos = np.array(call.target_xyz, dtype=np.float64)
+    holding = any(env.is_object_grasped(n) for n in env.scene_objects)
+    gripper_cmd = 1.0 if holding else -1.0
+    target_rot = _target_rotation(0.0, 0.0)
+
+    try:
+        reached, _ = _servo_to_pose(
+            ctx,
+            target_pos,
+            target_rot,
+            gripper_cmd,
+            pos_tol=_POS_TOL,
+            max_phase_steps=_BUDGET_MOVE_TO,
+        )
+    except ForceAbortException as exc:
+        return SkillExecutionOutcome(
+            ok=False,
+            status="EXECUTION_FAILED",
+            verifier_signal="collision_force_exceeded",
+            steps_taken=exc.steps_taken,
+            safety_error=exc.error,
+        )
+
+    if reached:
+        return SkillExecutionOutcome(
+            ok=True,
+            status="SUCCESS",
+            verifier_signal="ok",
+            steps_taken=ctx.steps_taken,
+        )
+    if ctx.remaining <= 0:
+        return SkillExecutionOutcome(
+            ok=False,
+            status="TIMEOUT",
+            verifier_signal="timeout",
+            steps_taken=ctx.steps_taken,
+        )
+    return SkillExecutionOutcome(
+        ok=False,
+        status="EXECUTION_FAILED",
+        verifier_signal="target_not_reached",
+        steps_taken=ctx.steps_taken,
+    )
+
+
+def execute_grasp(
+    env: TabletopPickPlaceEnv,
+    call: GraspCall,
+    step_fn: Callable[[np.ndarray, float], SafetyError | None],
+) -> SkillExecutionOutcome:
+    """Hover over target, descend with offsets/pitch, close gripper, lift, and verify."""
+    ctx = StepContext(env, step_fn, _BUDGET_GRASP, call.speed_scale)
+    obj_pos, obj_quat = env.get_object_pose(call.target)
+    table_z = float(env.table_offset[2])
+
+    yaw = _extract_yaw_rad(obj_quat)
+    pitch = call.approach_pitch_deg if call.approach == "angled" else 0.0
+    target_rot = _target_rotation(yaw_rad=yaw, pitch_deg=pitch)
+
+    hover_pos = np.array([obj_pos[0], obj_pos[1], min(obj_pos[2] + 0.12, 1.25)], dtype=np.float64)
+    grasp_z = max(table_z + 0.008, float(obj_pos[2]) + float(call.z_offset))
+    grasp_pos = np.array([obj_pos[0], obj_pos[1], grasp_z], dtype=np.float64)
+    lift_pos = np.array([obj_pos[0], obj_pos[1], min(obj_pos[2] + 0.14, 1.25)], dtype=np.float64)
+
+    try:
+        # Phase 1: pre-grasp hover with open gripper
+        reached_hover, _ = _servo_to_pose(
+            ctx, hover_pos, target_rot, -1.0, pos_tol=0.018, max_phase_steps=75
+        )
+        if not reached_hover and ctx.remaining <= 0:
+            return SkillExecutionOutcome(
+                ok=False,
+                status="TIMEOUT",
+                verifier_signal="timeout",
+                steps_taken=ctx.steps_taken,
+            )
+
+        # Refresh XY right before descent in case object shifted slightly
+        live_pos, _ = env.get_object_pose(call.target)
+        grasp_pos[0] = live_pos[0]
+        grasp_pos[1] = live_pos[1]
+        lift_pos[0] = live_pos[0]
+        lift_pos[1] = live_pos[1]
+
+        # Phase 2: descend to grasp pose with open gripper
+        reached_grasp, _ = _servo_to_pose(
+            ctx, grasp_pos, target_rot, -1.0, pos_tol=_DESCEND_POS_TOL, max_phase_steps=65
+        )
+        if not reached_grasp and ctx.remaining <= 0:
+            return SkillExecutionOutcome(
+                ok=False,
+                status="TIMEOUT",
+                verifier_signal="timeout",
+                steps_taken=ctx.steps_taken,
+            )
+
+        # Phase 3: close gripper firmly while holding position
+        if not _hold_gripper(ctx, grasp_pos, target_rot, 1.0, steps=18):
+            return SkillExecutionOutcome(
+                ok=False,
+                status="TIMEOUT",
+                verifier_signal="timeout",
+                steps_taken=ctx.steps_taken,
+            )
+
+        # Phase 4: lift vertically while keeping gripper closed
+        reached_lift, _ = _servo_to_pose(
+            ctx, lift_pos, target_rot, 1.0, pos_tol=0.02, max_phase_steps=65
+        )
+        if not reached_lift and ctx.remaining <= 0:
+            return SkillExecutionOutcome(
+                ok=False,
+                status="TIMEOUT",
+                verifier_signal="timeout",
+                steps_taken=ctx.steps_taken,
+            )
+    except ForceAbortException as exc:
+        return SkillExecutionOutcome(
+            ok=False,
+            status="EXECUTION_FAILED",
+            verifier_signal="collision_force_exceeded",
+            steps_taken=exc.steps_taken,
+            safety_error=exc.error,
+        )
+
+    post_pos, _ = env.get_object_pose(call.target)
+    grasped = env.is_object_grasped(call.target)
+    lifted = float(post_pos[2]) > table_z + 0.05
+    if grasped and lifted:
+        return SkillExecutionOutcome(
+            ok=True,
+            status="SUCCESS",
+            verifier_signal="ok",
+            steps_taken=ctx.steps_taken,
+        )
+    return SkillExecutionOutcome(
+        ok=False,
+        status="EXECUTION_FAILED",
+        verifier_signal="gripper_closed_empty_after_lift",
+        steps_taken=ctx.steps_taken,
+    )
+
+
+def execute_place(
+    env: TabletopPickPlaceEnv,
+    call: PlaceCall,
+    held_object: str,
+    step_fn: Callable[[np.ndarray, float], SafetyError | None],
+) -> SkillExecutionOutcome:
+    """Transport held object over destination, descend, open gripper, and retreat."""
+    ctx = StepContext(env, step_fn, _BUDGET_PLACE, call.speed_scale)
+    dest_pos, _ = env.get_object_pose(call.destination)
+    dest_bbox = env.object_bboxes[call.destination]
+    held_bbox = env.object_bboxes[held_object]
+
+    if call.target_xyz is not None:
+        tx, ty, surface_z = (
+            float(call.target_xyz[0]),
+            float(call.target_xyz[1]),
+            float(call.target_xyz[2]),
+        )
+    else:
+        tx = float(dest_pos[0])
+        ty = float(dest_pos[1])
+        surface_z = float(dest_pos[2]) + 0.5 * float(dest_bbox[2])
+
+    held_half_z = 0.5 * float(held_bbox[2])
+    hover_z = min(surface_z + 0.16, 1.24)
+    release_z = surface_z + float(call.release_height) + held_half_z
+
+    hover_pos = np.array([tx, ty, hover_z], dtype=np.float64)
+    release_pos = np.array([tx, ty, release_z], dtype=np.float64)
+    retreat_pos = np.array([tx, ty, min(surface_z + 0.16, 1.24)], dtype=np.float64)
+    target_rot = _target_rotation(0.0, 0.0)
+
+    def dropped_mid_transit() -> bool:
+        return not env.is_object_grasped(held_object)
+
+    try:
+        # Phase 1: transit to hover above destination
+        reached_hover, dropped = _servo_to_pose(
+            ctx,
+            hover_pos,
+            target_rot,
+            1.0,
+            pos_tol=0.018,
+            max_phase_steps=85,
+            abort_if=dropped_mid_transit,
+        )
+        if dropped:
+            return SkillExecutionOutcome(
+                ok=False,
+                status="EXECUTION_FAILED",
+                verifier_signal="object_dropped",
+                steps_taken=ctx.steps_taken,
+            )
+        if not reached_hover and ctx.remaining <= 0:
+            return SkillExecutionOutcome(
+                ok=False,
+                status="TIMEOUT",
+                verifier_signal="timeout",
+                steps_taken=ctx.steps_taken,
+            )
+
+        # Phase 2: descend cleanly to release height
+        reached_release, dropped = _servo_to_pose(
+            ctx,
+            release_pos,
+            target_rot,
+            1.0,
+            pos_tol=0.014,
+            max_phase_steps=65,
+            abort_if=dropped_mid_transit,
+        )
+        if dropped:
+            return SkillExecutionOutcome(
+                ok=False,
+                status="EXECUTION_FAILED",
+                verifier_signal="object_dropped",
+                steps_taken=ctx.steps_taken,
+            )
+        if not reached_release and ctx.remaining <= 0:
+            return SkillExecutionOutcome(
+                ok=False,
+                status="TIMEOUT",
+                verifier_signal="timeout",
+                steps_taken=ctx.steps_taken,
+            )
+
+        # Phase 3: open gripper to release object
+        if not _hold_gripper(ctx, release_pos, target_rot, -1.0, steps=14):
+            return SkillExecutionOutcome(
+                ok=False,
+                status="TIMEOUT",
+                verifier_signal="timeout",
+                steps_taken=ctx.steps_taken,
+            )
+
+        # Phase 4: retreat upward cleanly
+        reached_retreat, _ = _servo_to_pose(
+            ctx, retreat_pos, target_rot, -1.0, pos_tol=0.025, max_phase_steps=50
+        )
+        if not reached_retreat and ctx.remaining <= 0:
+            return SkillExecutionOutcome(
+                ok=False,
+                status="TIMEOUT",
+                verifier_signal="timeout",
+                steps_taken=ctx.steps_taken,
+            )
+
+        # Brief settle so cube comes to rest on destination
+        _hold_gripper(ctx, retreat_pos, target_rot, -1.0, steps=min(10, ctx.remaining))
+    except ForceAbortException as exc:
+        return SkillExecutionOutcome(
+            ok=False,
+            status="EXECUTION_FAILED",
+            verifier_signal="collision_force_exceeded",
+            steps_taken=exc.steps_taken,
+            safety_error=exc.error,
+        )
+
+    final_pos, _ = env.get_object_pose(held_object)
+    still_held = env.is_object_grasped(held_object)
+    err_x = abs(float(final_pos[0]) - tx)
+    err_y = abs(float(final_pos[1]) - ty)
+    if not still_held and err_x <= BIN_CONTAINMENT_TOL_XY and err_y <= BIN_CONTAINMENT_TOL_XY:
+        return SkillExecutionOutcome(
+            ok=True,
+            status="SUCCESS",
+            verifier_signal="ok",
+            steps_taken=ctx.steps_taken,
+        )
+    return SkillExecutionOutcome(
+        ok=False,
+        status="EXECUTION_FAILED",
+        verifier_signal="target_not_reached",
+        steps_taken=ctx.steps_taken,
+    )
+
+
+def execute_push_aside(
+    env: TabletopPickPlaceEnv,
+    call: PushAsideCall,
+    step_fn: Callable[[np.ndarray, float], SafetyError | None],
+) -> SkillExecutionOutcome:
+    """Approach side of target with closed fingers, push by (dx, dy), and retreat."""
+    ctx = StepContext(env, step_fn, _BUDGET_PUSH, call.speed_scale)
+    start_pos, _ = env.get_object_pose(call.target)
+    table_z = float(env.table_offset[2])
+
+    push_vec = np.array([float(call.dx), float(call.dy)], dtype=np.float64)
+    push_dist = float(np.linalg.norm(push_vec))
+    if push_dist < 1e-6:
+        return SkillExecutionOutcome(
+            ok=True,
+            status="SUCCESS",
+            verifier_signal="ok",
+            steps_taken=0,
+        )
+
+    unit_dir = push_vec / push_dist
+    standoff = 0.065
+    push_z = max(table_z + 0.024, float(start_pos[2]))
+
+    approach_xy = start_pos[:2] - unit_dir * standoff
+    end_xy = start_pos[:2] + push_vec
+
+    hover_start = np.array([approach_xy[0], approach_xy[1], push_z + 0.11], dtype=np.float64)
+    behind_pos = np.array([approach_xy[0], approach_xy[1], push_z], dtype=np.float64)
+    push_end = np.array([end_xy[0], end_xy[1], push_z], dtype=np.float64)
+    retreat_pos = np.array([end_xy[0], end_xy[1], push_z + 0.12], dtype=np.float64)
+    target_rot = _target_rotation(0.0, 0.0)
+
+    try:
+        # Close fingers first so gripper acts as a clean rigid pusher
+        reached_hover, _ = _servo_to_pose(
+            ctx, hover_start, target_rot, 1.0, pos_tol=0.02, max_phase_steps=65
+        )
+        if not reached_hover and ctx.remaining <= 0:
+            return SkillExecutionOutcome(
+                ok=False,
+                status="TIMEOUT",
+                verifier_signal="timeout",
+                steps_taken=ctx.steps_taken,
+            )
+
+        reached_behind, _ = _servo_to_pose(
+            ctx, behind_pos, target_rot, 1.0, pos_tol=0.016, max_phase_steps=55
+        )
+        if not reached_behind and ctx.remaining <= 0:
+            return SkillExecutionOutcome(
+                ok=False,
+                status="TIMEOUT",
+                verifier_signal="timeout",
+                steps_taken=ctx.steps_taken,
+            )
+
+        reached_end, _ = _servo_to_pose(
+            ctx, push_end, target_rot, 1.0, pos_tol=0.02, max_phase_steps=75
+        )
+        if not reached_end and ctx.remaining <= 0:
+            return SkillExecutionOutcome(
+                ok=False,
+                status="TIMEOUT",
+                verifier_signal="timeout",
+                steps_taken=ctx.steps_taken,
+            )
+
+        _servo_to_pose(ctx, retreat_pos, target_rot, -1.0, pos_tol=0.025, max_phase_steps=45)
+    except ForceAbortException as exc:
+        return SkillExecutionOutcome(
+            ok=False,
+            status="EXECUTION_FAILED",
+            verifier_signal="collision_force_exceeded",
+            steps_taken=exc.steps_taken,
+            safety_error=exc.error,
+        )
+
+    final_pos, _ = env.get_object_pose(call.target)
+    disp = final_pos[:2] - start_pos[:2]
+    proj = float(np.dot(disp, unit_dir))
+    if proj >= min(0.015, 0.35 * push_dist):
+        return SkillExecutionOutcome(
+            ok=True,
+            status="SUCCESS",
+            verifier_signal="ok",
+            steps_taken=ctx.steps_taken,
+        )
+    return SkillExecutionOutcome(
+        ok=False,
+        status="EXECUTION_FAILED",
+        verifier_signal="target_not_reached",
+        steps_taken=ctx.steps_taken,
+    )
+
+
+def dispatch_skill(
+    env: TabletopPickPlaceEnv,
+    call: SkillCall,
+    held_object: str | None,
+    step_fn: Callable[[np.ndarray, float], SafetyError | None],
+) -> SkillExecutionOutcome:
+    """Dispatch a SafetyGate-approved SkillCall to its System-1 controller."""
+    if isinstance(call, MoveToCall):
+        return execute_move_to(env, call, step_fn)
+    if isinstance(call, GraspCall):
+        return execute_grasp(env, call, step_fn)
+    if isinstance(call, PlaceCall):
+        if held_object is None:
+            return SkillExecutionOutcome(
+                ok=False,
+                status="EXECUTION_FAILED",
+                verifier_signal="object_dropped",
+                steps_taken=0,
+            )
+        return execute_place(env, call, held_object, step_fn)
+    if isinstance(call, PushAsideCall):
+        return execute_push_aside(env, call, step_fn)
+    return SkillExecutionOutcome(
+        ok=False,
+        status="EXECUTION_FAILED",
+        verifier_signal="runtime_exception",
+        steps_taken=0,
+    )

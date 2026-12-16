@@ -1,0 +1,288 @@
+"""SimAdapter implementing RobotEnvAdapter with mandatory SafetyGate enforcement."""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+import numpy as np
+
+from robot_mem.contracts import (
+    GoalSpec,
+    ObjectState,
+    RobotState,
+    SafetyError,
+    SceneState,
+    SkillCall,
+    SkillResult,
+)
+from robot_mem.sim.env import BIN_POSITION, TabletopPickPlaceEnv
+from robot_mem.sim.recorder import RolloutRecorder
+from robot_mem.sim.safety import SafetyGate
+from robot_mem.sim.skills import dispatch_skill
+
+_GOAL_INSTRUCTION = "Pick up red_cube and place it inside bin."
+
+
+def _uninitialized_scene_state() -> SceneState:
+    """Sentinel SceneState returned when SafetyGate rejects before reset()."""
+    return SceneState(
+        scene_id="uninitialized",
+        seed=-1,
+        step=0,
+        sim_steps=0,
+        objects={},
+        robot=RobotState(
+            ee_xyz=(0.0, 0.0, 0.0),
+            ee_quat_xyzw=(0.0, 0.0, 0.0, 1.0),
+            gripper_width=0.0,
+            holding=None,
+            ee_force_norm=0.0,
+        ),
+        goal=GoalSpec(
+            instruction=_GOAL_INSTRUCTION,
+            target_object="red_cube",
+            destination="bin",
+            destination_xyz=BIN_POSITION,
+            success=False,
+        ),
+    )
+
+
+class SimAdapter:
+    """High-level safe adapter wrapping TabletopPickPlaceEnv + SafetyGate + Skills."""
+
+    def __init__(
+        self,
+        *,
+        viewer: bool = False,
+        control_freq: int = 20,
+        camera_height: int = 240,
+        camera_width: int = 320,
+        enable_obstacle: bool = False,
+        cube_friction: tuple[float, float, float] | None = None,
+        safety_gate: SafetyGate | None = None,
+        recorder: RolloutRecorder | None = None,
+    ) -> None:
+        self._env = TabletopPickPlaceEnv(
+            viewer=viewer,
+            control_freq=control_freq,
+            camera_height=camera_height,
+            camera_width=camera_width,
+            enable_obstacle=enable_obstacle,
+            cube_friction=cube_friction,
+            seed=0,
+        )
+        self.safety_gate = safety_gate or SafetyGate()
+        self._recorder: RolloutRecorder | None = recorder
+        self._initialized = False
+        self._closed = False
+        self._seed = 0
+        self._step = 0
+        self._sim_steps = 0
+        self._record_counter = 0
+
+    def attach_recorder(self, recorder: RolloutRecorder | None) -> None:
+        """Attach or detach a RolloutRecorder for automatic frame capture during skills."""
+        self._recorder = recorder
+
+    def reset(self, seed: int = 0) -> SceneState:
+        """Deterministically reset simulation state for ``seed``."""
+        if self._closed:
+            raise RuntimeError("Cannot reset a closed SimAdapter")
+        self._seed = int(seed)
+        self._step = 0
+        self._sim_steps = 0
+        self._record_counter = 0
+        self._env.reset_seed(self._seed)
+        self._initialized = True
+        if self._recorder is not None:
+            self._recorder.capture(self)
+        return self.get_scene_state()
+
+    def get_scene_state(self) -> SceneState:
+        """Extract 100% JSON-serializable geometric and contact truth from MuJoCo."""
+        if self._closed or not self._initialized:
+            raise RuntimeError("SimAdapter is not initialized; call reset() first")
+
+        contacts = self._env.get_contacts_by_object()
+        objects: dict[str, ObjectState] = {}
+        holding: str | None = None
+
+        for name in sorted(self._env.scene_objects.keys()):
+            pos, quat_xyzw = self._env.get_object_pose(name)
+            in_gripper = self._env.is_object_grasped(name)
+            if in_gripper and holding is None:
+                holding = name
+            objects[name] = ObjectState(
+                name=name,
+                pos_xyz=(float(pos[0]), float(pos[1]), float(pos[2])),
+                quat_xyzw=(
+                    float(quat_xyzw[0]),
+                    float(quat_xyzw[1]),
+                    float(quat_xyzw[2]),
+                    float(quat_xyzw[3]),
+                ),
+                bbox_xyz=self._env.object_bboxes[name],
+                in_gripper=in_gripper,
+                contact_with=contacts.get(name, []),
+            )
+
+        ee_pos, ee_quat_xyzw, _ = self._env.get_ee_pose()
+        robot = RobotState(
+            ee_xyz=(float(ee_pos[0]), float(ee_pos[1]), float(ee_pos[2])),
+            ee_quat_xyzw=(
+                float(ee_quat_xyzw[0]),
+                float(ee_quat_xyzw[1]),
+                float(ee_quat_xyzw[2]),
+                float(ee_quat_xyzw[3]),
+            ),
+            gripper_width=self._env.get_gripper_width(),
+            holding=holding,
+            ee_force_norm=self._env.get_ee_force_norm(),
+        )
+
+        bin_pos, _ = self._env.get_object_pose("bin")
+        goal = GoalSpec(
+            instruction=_GOAL_INSTRUCTION,
+            target_object="red_cube",
+            destination="bin",
+            destination_xyz=(float(bin_pos[0]), float(bin_pos[1]), float(bin_pos[2])),
+            success=bool(self._env._check_success()),
+        )
+
+        return SceneState(
+            scene_id=f"tabletop_pick_place_seed_{self._seed}",
+            seed=self._seed,
+            step=self._step,
+            sim_steps=self._sim_steps,
+            objects=objects,
+            robot=robot,
+            goal=goal,
+        )
+
+    def _step_checked(self, raw_action: np.ndarray, speed_scale: float) -> SafetyError | None:
+        """Clamp OSC delta via SafetyGate, step physics, record frame, and check force."""
+        clamped = self.safety_gate.clamp_action(raw_action, speed_scale)
+        self._env.step(clamped)
+        self._sim_steps += 1
+
+        if self._recorder is not None:
+            self._record_counter += 1
+            if self._record_counter % self._recorder.capture_every == 0:
+                self._recorder.capture(self)
+
+        force_norm = self._env.get_ee_force_norm()
+        force_err = self.safety_gate.check_force(force_norm)
+        if force_err is not None:
+            # Fail-closed immediate stop command
+            stop_action = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, float(clamped[6])])
+            self._env.step(stop_action)
+            self._sim_steps += 1
+            return force_err
+        return None
+
+    def execute_skill(self, call: SkillCall | dict[str, Any]) -> SkillResult:
+        """Validate ``call`` with SafetyGate and execute one bounded System-1 skill."""
+        t0 = time.perf_counter()
+
+        env_ready = self._initialized and not self._closed
+        current_state = self.get_scene_state() if env_ready else None
+
+        decision = self.safety_gate.validate(
+            call,
+            current_state,
+            env_initialized=env_ready,
+        )
+        if not decision.allowed or decision.skill is None:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            state_after = current_state if current_state is not None else _uninitialized_scene_state()
+            return SkillResult(
+                ok=False,
+                skill=decision.skill,
+                raw_call=decision.raw_call,
+                status="REJECTED_BY_SAFETY",
+                safety_error=decision.error,
+                verifier_signal="safety_rejected",
+                steps_taken=0,
+                duration_ms=elapsed_ms,
+                state_after=state_after,
+                task_success=state_after.goal.success,
+            )
+
+        assert current_state is not None
+        parsed_call = decision.skill
+        self._step += 1
+
+        try:
+            outcome = dispatch_skill(
+                self._env,
+                parsed_call,
+                current_state.robot.holding,
+                self._step_checked,
+            )
+            if self._recorder is not None:
+                self._recorder.capture(self)
+            state_after = self.get_scene_state()
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return SkillResult(
+                ok=outcome.ok,
+                skill=parsed_call,
+                raw_call=decision.raw_call,
+                status=outcome.status,
+                safety_error=outcome.safety_error,
+                verifier_signal=outcome.verifier_signal,
+                steps_taken=outcome.steps_taken,
+                duration_ms=elapsed_ms,
+                state_after=state_after,
+                task_success=state_after.goal.success,
+            )
+        except Exception as exc:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            try:
+                state_after = self.get_scene_state()
+            except Exception:
+                state_after = _uninitialized_scene_state()
+            return SkillResult(
+                ok=False,
+                skill=parsed_call,
+                raw_call=decision.raw_call,
+                status="EXECUTION_FAILED",
+                safety_error=None,
+                verifier_signal="runtime_exception",
+                steps_taken=0,
+                duration_ms=elapsed_ms,
+                state_after=state_after,
+                task_success=state_after.goal.success,
+                keyframe_path=None,
+            )
+
+    def nudge_object(self, name: str, dxyz: tuple[float, float, float]) -> SceneState:
+        """Phase-2 perturbation helper: shift a movable object by dxyz and return state."""
+        if self._closed or not self._initialized:
+            raise RuntimeError("SimAdapter is not initialized; call reset() first")
+        self._env.nudge_object(name, dxyz)
+        return self.get_scene_state()
+
+    def render_rgb(self, camera: str = "agentview") -> np.ndarray:
+        """Render an upright (H, W, 3) uint8 RGB image from ``camera``."""
+        if self._closed or not self._initialized:
+            raise RuntimeError("SimAdapter is not initialized; call reset() first")
+        return self._env.render_camera_rgb(camera=camera)
+
+    def close(self) -> None:
+        """Close MuJoCo and offscreen OpenGL resources cleanly (idempotent)."""
+        if self._closed:
+            return
+        self._closed = True
+        self._initialized = False
+        try:
+            self._env.close()
+        finally:
+            self._recorder = None
+
+    def __enter__(self) -> SimAdapter:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()

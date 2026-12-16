@@ -1,0 +1,384 @@
+"""Minimal robosuite 1.5.2 Panda tabletop pick-and-place environment (Module 1).
+
+Preserves macOS Darwin CGL <-> Linux EGL parity and exposes Phase-2 perturbation
+hooks (overhead obstacle, custom cube friction, and object nudging).
+"""
+
+from __future__ import annotations
+
+import os
+import platform
+from typing import Any
+
+import numpy as np
+
+
+def _guard_darwin_gl() -> None:
+    """Unset MUJOCO_GL=egl on macOS so Darwin CGL offscreen rendering works."""
+    current = os.environ.get("MUJOCO_GL")
+    if platform.system() == "Darwin" and current is not None and current.strip().lower() == "egl":
+        os.environ.pop("MUJOCO_GL", None)
+
+
+_guard_darwin_gl()
+
+from robosuite.controllers import load_composite_controller_config  # noqa: E402
+from robosuite.environments.manipulation.manipulation_env import ManipulationEnv  # noqa: E402
+from robosuite.models.arenas import TableArena  # noqa: E402
+from robosuite.models.objects import BoxObject  # noqa: E402
+from robosuite.models.tasks import ManipulationTask  # noqa: E402
+from robosuite.utils.mjcf_utils import array_to_string  # noqa: E402
+from robosuite.utils.placement_samplers import UniformRandomSampler  # noqa: E402
+from robosuite.utils.transform_utils import convert_quat, mat2quat  # noqa: E402
+
+TABLE_FULL_SIZE = (0.8, 0.8, 0.05)
+TABLE_FRICTION = (1.0, 5e-3, 1e-4)
+TABLE_OFFSET = (0.0, 0.0, 0.8)
+
+CUBE_HALF_EXTENT = 0.022
+BIN_HALF_EXTENTS = (0.09, 0.09, 0.004)
+BIN_POSITION = (0.0, 0.18, TABLE_OFFSET[2] + BIN_HALF_EXTENTS[2])
+
+# Strict containment margin: 0.058 + 0.022 * sqrt(2) ~= 0.0891 < 0.09 bin half-extent
+BIN_CONTAINMENT_TOL_XY = 0.058
+
+OBSTACLE_HALF_EXTENTS = (0.08, 0.04, 0.015)
+OBSTACLE_POSITION = (0.0, -0.08, TABLE_OFFSET[2] + 0.14)
+
+
+def assert_viewer_supported(viewer: bool) -> None:
+    """Guard viewer=True on macOS outside mjpython with a clear RuntimeError."""
+    if not viewer:
+        return
+    if platform.system() == "Darwin" and not os.environ.get("MJPYTHON_BIN"):
+        raise RuntimeError(
+            "Interactive MuJoCo viewer (viewer=True) on macOS requires launching with "
+            "'.venv/bin/mjpython <script.py>'. Use viewer=False for headless offscreen "
+            "execution with '.venv/bin/python'."
+        )
+
+
+def build_default_controller_config() -> dict[str, Any]:
+    """Load verified robosuite 1.5.2 BASIC composite controller (OSC_POSE for Panda)."""
+    cfg = load_composite_controller_config(controller="BASIC")
+    if cfg is None:
+        raise RuntimeError("Failed to load robosuite BASIC composite controller config")
+    # Panda is a single-arm (right) fixed-base robot; prune unused humanoid body parts.
+    if isinstance(cfg.get("body_parts"), dict) and "right" in cfg["body_parts"]:
+        cfg["body_parts"] = {"right": cfg["body_parts"]["right"]}
+    return cfg
+
+
+class TabletopPickPlaceEnv(ManipulationEnv):
+    """Single-arm Panda tabletop pick-and-place environment for Module 1."""
+
+    def __init__(
+        self,
+        *,
+        viewer: bool = False,
+        control_freq: int = 20,
+        horizon: int = 2000,
+        camera_names: str | list[str] = "agentview",
+        camera_height: int = 240,
+        camera_width: int = 320,
+        enable_obstacle: bool = False,
+        cube_friction: tuple[float, float, float] | None = None,
+        seed: int = 0,
+    ) -> None:
+        _guard_darwin_gl()
+        assert_viewer_supported(viewer)
+
+        self.table_full_size = TABLE_FULL_SIZE
+        self.table_friction = TABLE_FRICTION
+        self.table_offset = np.array(TABLE_OFFSET, dtype=np.float64)
+        self.enable_obstacle = bool(enable_obstacle)
+        self.cube_friction = cube_friction
+        self.camera_height = int(camera_height)
+        self.camera_width = int(camera_width)
+        self._viewer_enabled = bool(viewer)
+        self._initial_build_done = False
+
+        self.scene_objects: dict[str, BoxObject] = {}
+        self.object_bboxes: dict[str, tuple[float, float, float]] = {}
+        self.object_body_ids: dict[str, int] = {}
+        self._geom_to_entity: dict[int, str] = {}
+        self.placement_initializer: UniformRandomSampler | None = None
+
+        controller_configs = build_default_controller_config()
+        super().__init__(
+            robots="Panda",
+            env_configuration="default",
+            controller_configs=controller_configs,
+            gripper_types="default",
+            base_types="default",
+            initialization_noise=None,
+            use_camera_obs=False,
+            has_renderer=viewer,
+            has_offscreen_renderer=True,
+            render_camera="agentview",
+            control_freq=control_freq,
+            lite_physics=True,
+            horizon=horizon,
+            ignore_done=True,
+            hard_reset=False,
+            camera_names=camera_names,
+            camera_heights=self.camera_height,
+            camera_widths=self.camera_width,
+            seed=seed,
+        )
+        self._initial_build_done = True
+
+    def _load_model(self) -> None:
+        super()._load_model()
+
+        xpos = self.robots[0].robot_model.base_xpos_offset["table"](self.table_full_size[0])
+        self.robots[0].robot_model.set_base_xpos(xpos)
+
+        mujoco_arena = TableArena(
+            table_full_size=self.table_full_size,
+            table_friction=self.table_friction,
+            table_offset=self.table_offset,
+        )
+        mujoco_arena.set_origin([0.0, 0.0, 0.0])
+
+        friction = (
+            tuple(float(x) for x in self.cube_friction)
+            if self.cube_friction is not None
+            else (1.0, 0.005, 0.0001)
+        )
+        self.red_cube = BoxObject(
+            name="red_cube",
+            size=[CUBE_HALF_EXTENT, CUBE_HALF_EXTENT, CUBE_HALF_EXTENT],
+            rgba=[0.85, 0.15, 0.15, 1.0],
+            friction=friction,
+            density=300.0,
+            rng=self.rng,
+        )
+
+        self.bin_pad = BoxObject(
+            name="bin",
+            size=list(BIN_HALF_EXTENTS),
+            rgba=[0.15, 0.45, 0.85, 1.0],
+            joints=None,
+            rng=self.rng,
+        )
+        self.bin_pad.get_obj().set("pos", array_to_string(np.array(BIN_POSITION)))
+
+        mujoco_objects: list[BoxObject] = [self.red_cube, self.bin_pad]
+        self.scene_objects = {
+            "red_cube": self.red_cube,
+            "bin": self.bin_pad,
+        }
+        self.object_bboxes = {
+            "red_cube": (
+                2.0 * CUBE_HALF_EXTENT,
+                2.0 * CUBE_HALF_EXTENT,
+                2.0 * CUBE_HALF_EXTENT,
+            ),
+            "bin": (
+                2.0 * BIN_HALF_EXTENTS[0],
+                2.0 * BIN_HALF_EXTENTS[1],
+                2.0 * BIN_HALF_EXTENTS[2],
+            ),
+        }
+
+        self.obstacle: BoxObject | None = None
+        if self.enable_obstacle:
+            self.obstacle = BoxObject(
+                name="obstacle",
+                size=list(OBSTACLE_HALF_EXTENTS),
+                rgba=[0.35, 0.35, 0.38, 1.0],
+                joints=None,
+                rng=self.rng,
+            )
+            self.obstacle.get_obj().set("pos", array_to_string(np.array(OBSTACLE_POSITION)))
+            mujoco_objects.append(self.obstacle)
+            self.scene_objects["obstacle"] = self.obstacle
+            self.object_bboxes["obstacle"] = (
+                2.0 * OBSTACLE_HALF_EXTENTS[0],
+                2.0 * OBSTACLE_HALF_EXTENTS[1],
+                2.0 * OBSTACLE_HALF_EXTENTS[2],
+            )
+
+        self.placement_initializer = UniformRandomSampler(
+            name="RedCubeSampler",
+            mujoco_objects=self.red_cube,
+            x_range=[-0.08, 0.08],
+            y_range=[-0.14, -0.02],
+            rotation=[-0.35, 0.35],
+            rotation_axis="z",
+            ensure_object_boundary_in_range=False,
+            ensure_valid_placement=True,
+            reference_pos=self.table_offset,
+            z_offset=0.002,
+            rng=self.rng,
+        )
+
+        self.model = ManipulationTask(
+            mujoco_arena=mujoco_arena,
+            mujoco_robots=[robot.robot_model for robot in self.robots],
+            mujoco_objects=mujoco_objects,
+        )
+
+    def _setup_references(self) -> None:
+        super()._setup_references()
+        self.object_body_ids = {
+            name: self.sim.model.body_name2id(obj.root_body)
+            for name, obj in self.scene_objects.items()
+        }
+        self._geom_to_entity = {}
+        try:
+            table_gid = self.sim.model.geom_name2id("table_collision")
+            self._geom_to_entity[table_gid] = "table"
+        except Exception:
+            pass
+
+        for name, obj in self.scene_objects.items():
+            for geom_name in obj.contact_geoms:
+                try:
+                    gid = self.sim.model.geom_name2id(geom_name)
+                    self._geom_to_entity[gid] = name
+                except Exception:
+                    continue
+
+        gripper = self.robots[0].gripper["right"]
+        for geom_list in gripper.important_geoms.values():
+            for geom_name in geom_list:
+                try:
+                    gid = self.sim.model.geom_name2id(geom_name)
+                    self._geom_to_entity[gid] = "gripper"
+                except Exception:
+                    continue
+
+    def _reset_internal(self) -> None:
+        super()._reset_internal()
+        if not self.deterministic_reset and self.placement_initializer is not None:
+            self.placement_initializer.rng = self.rng
+            placements = self.placement_initializer.sample()
+            for obj_pos, obj_quat, obj in placements.values():
+                if obj.joints:
+                    self.sim.data.set_joint_qpos(
+                        obj.joints[0],
+                        np.concatenate([np.array(obj_pos), np.array(obj_quat)]),
+                    )
+
+    def reset_seed(self, seed: int = 0) -> dict[str, Any]:
+        """Deterministically reset robot and objects for a given integer seed."""
+        self.rng = np.random.default_rng(int(seed))
+        if self.placement_initializer is not None:
+            self.placement_initializer.rng = self.rng
+        obs = self.reset()
+        # Open gripper and settle cube cleanly onto the table surface
+        settle_action = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0], dtype=np.float64)
+        for _ in range(8):
+            obs, _, _, _ = self.step(settle_action)
+        return obs
+
+    def reward(self, action: np.ndarray | None = None) -> float:
+        return 1.0 if self._check_success() else 0.0
+
+    def get_ee_pose(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return world-frame (ee_pos, ee_quat_xyzw, ee_rot_mat)."""
+        site_id = self.robots[0].eef_site_id["right"]
+        pos = self.sim.data.site_xpos[site_id].copy()
+        rot = self.sim.data.site_xmat[site_id].reshape(3, 3).copy()
+        quat_xyzw = mat2quat(rot)
+        return pos, quat_xyzw, rot
+
+    def get_gripper_width(self) -> float:
+        """Return total Panda parallel-jaw opening width in meters."""
+        idxs = self.robots[0]._ref_gripper_joint_pos_indexes["right"]
+        qpos = self.sim.data.qpos[idxs]
+        return float(np.sum(np.abs(qpos)))
+
+    def get_ee_force_norm(self) -> float:
+        """Return Euclidean norm (Newtons) of Panda wrist force sensor."""
+        force = np.asarray(self.robots[0].ee_force["right"], dtype=np.float64)
+        return float(np.linalg.norm(force))
+
+    def get_object_pose(self, name: str) -> tuple[np.ndarray, np.ndarray]:
+        """Return world-frame (pos_xyz, quat_xyzw) for named scene object."""
+        body_id = self.object_body_ids[name]
+        pos = self.sim.data.body_xpos[body_id].copy()
+        quat_wxyz = self.sim.data.body_xquat[body_id].copy()
+        quat_xyzw = convert_quat(quat_wxyz, to="xyzw")
+        return pos, quat_xyzw
+
+    def get_object_linvel(self, name: str) -> np.ndarray:
+        """Return linear velocity vector for a free-joint object (zeros if static)."""
+        obj = self.scene_objects[name]
+        if not obj.joints:
+            return np.zeros(3, dtype=np.float64)
+        vel = np.asarray(self.sim.data.get_joint_qvel(obj.joints[0]), dtype=np.float64)
+        return vel[:3].copy()
+
+    def is_object_grasped(self, name: str) -> bool:
+        """Check whether the Panda gripper holds ``name`` securely."""
+        obj = self.scene_objects.get(name)
+        if obj is None or not obj.joints:
+            return False
+        gripper = self.robots[0].gripper["right"]
+        width = self.get_gripper_width()
+        if width < 0.008 or width > 0.075:
+            return False
+        return bool(self._check_grasp(gripper=gripper, object_geoms=obj))
+
+    def get_contacts_by_object(self) -> dict[str, list[str]]:
+        """Map each logical scene object name to sorted unique contacting entities."""
+        contacts: dict[str, set[str]] = {name: set() for name in self.scene_objects}
+        for idx in range(int(self.sim.data.ncon)):
+            c = self.sim.data.contact[idx]
+            e1 = self._geom_to_entity.get(int(c.geom1))
+            e2 = self._geom_to_entity.get(int(c.geom2))
+            if e1 is None or e2 is None or e1 == e2:
+                continue
+            if e1 in contacts:
+                contacts[e1].add(e2)
+            if e2 in contacts:
+                contacts[e2].add(e1)
+        return {name: sorted(peers) for name, peers in contacts.items()}
+
+    def nudge_object(self, name: str, dxyz: tuple[float, float, float]) -> None:
+        """Phase-2 perturbation hook: shift a free-joint object's position by dxyz."""
+        obj = self.scene_objects.get(name)
+        if obj is None:
+            raise KeyError(f"Unknown scene object: {name!r}")
+        if not obj.joints:
+            raise ValueError(f"Object {name!r} is static and cannot be nudged")
+        delta = np.asarray(dxyz, dtype=np.float64)
+        if delta.shape != (3,) or not np.all(np.isfinite(delta)):
+            raise ValueError("dxyz must be a finite 3-element vector")
+        qpos = np.asarray(self.sim.data.get_joint_qpos(obj.joints[0]), dtype=np.float64).copy()
+        qpos[:3] += delta
+        self.sim.data.set_joint_qpos(obj.joints[0], qpos)
+        self.sim.forward()
+
+    def render_camera_rgb(
+        self,
+        camera: str = "agentview",
+        width: int | None = None,
+        height: int | None = None,
+    ) -> np.ndarray:
+        """Render an upright (H, W, 3) uint8 RGB image from the named camera."""
+        w = int(width or self.camera_width)
+        h = int(height or self.camera_height)
+        frame = self.sim.render(width=w, height=h, camera_name=camera)
+        # robosuite uses OpenGL bottom-up image convention; flip to standard top-down RGB.
+        return np.ascontiguousarray(frame[::-1], dtype=np.uint8)
+
+    def _check_success(self) -> bool:
+        """Return True iff red_cube rests strictly inside the bin zone and is not held."""
+        if self.is_object_grasped("red_cube"):
+            return False
+        cube_pos, _ = self.get_object_pose("red_cube")
+        bin_pos, _ = self.get_object_pose("bin")
+        dx = abs(float(cube_pos[0] - bin_pos[0]))
+        dy = abs(float(cube_pos[1] - bin_pos[1]))
+        table_z = float(self.table_offset[2])
+        speed = float(np.linalg.norm(self.get_object_linvel("red_cube")))
+        return (
+            dx <= BIN_CONTAINMENT_TOL_XY
+            and dy <= BIN_CONTAINMENT_TOL_XY
+            and table_z <= float(cube_pos[2]) <= table_z + 0.055
+            and speed < 0.05
+        )
