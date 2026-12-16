@@ -1,0 +1,224 @@
+"""Shared M1 <-> M2 Pydantic v2 data contracts and RobotEnvAdapter protocol.
+
+All request and state models use ``extra="forbid"`` and reject non-finite
+floats (``NaN`` / ``Inf``) as well as booleans disguised as numbers.
+"""
+
+from __future__ import annotations
+
+import math
+import numbers
+from typing import Annotated, Any, Literal, Protocol, Union, runtime_checkable
+
+import numpy as np
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+
+_STRICT_MODEL_CONFIG = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
+def _validate_finite_float(value: Any) -> float:
+    """Ensure numeric values are real numbers (never bool) and finite."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError(f"Expected a finite real number, got {type(value).__name__}")
+    out = float(value)
+    if not math.isfinite(out):
+        raise ValueError("Non-finite float (NaN or Inf) is not allowed")
+    return out
+
+
+def _validate_non_bool_int(value: Any) -> int:
+    """Ensure integer fields do not silently coerce booleans."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        raise ValueError(f"Expected an integer, got {type(value).__name__}")
+    return int(value)
+
+
+def _validate_non_empty_str(value: Any) -> str:
+    """Ensure identifier strings are actual strings (never coerced non-strings)."""
+    if not isinstance(value, str):
+        raise ValueError(f"Expected a string, got {type(value).__name__}")
+    return value
+
+
+FiniteFloat = Annotated[float, BeforeValidator(_validate_finite_float)]
+StrictInt = Annotated[int, BeforeValidator(_validate_non_bool_int)]
+StrictStr = Annotated[str, BeforeValidator(_validate_non_empty_str)]
+Vec3 = tuple[FiniteFloat, FiniteFloat, FiniteFloat]
+QuatXYZW = tuple[FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat]
+
+SafetyErrorCode = Literal[
+    "UNKNOWN_SKILL",
+    "SCHEMA_INVALID",
+    "RAW_CONTROL_FORBIDDEN",
+    "OUT_OF_WORKSPACE",
+    "PARAM_OUT_OF_BOUNDS",
+    "OBJECT_NOT_FOUND",
+    "PRECONDITION_FAILED",
+    "VELOCITY_LIMIT_EXCEEDED",
+    "FORCE_LIMIT_EXCEEDED",
+]
+
+SkillStatus = Literal[
+    "SUCCESS",
+    "REJECTED_BY_SAFETY",
+    "EXECUTION_FAILED",
+    "TIMEOUT",
+]
+
+
+class ObjectState(BaseModel):
+    """Geometric and contact truth for one object in the tabletop scene."""
+
+    model_config = _STRICT_MODEL_CONFIG
+
+    name: StrictStr
+    pos_xyz: Vec3
+    quat_xyzw: QuatXYZW
+    bbox_xyz: Vec3
+    in_gripper: bool
+    contact_with: list[StrictStr]
+
+
+class RobotState(BaseModel):
+    """End-effector pose, gripper opening, held object, and EE force norm."""
+
+    model_config = _STRICT_MODEL_CONFIG
+
+    ee_xyz: Vec3
+    ee_quat_xyzw: QuatXYZW
+    gripper_width: FiniteFloat
+    holding: StrictStr | None
+    ee_force_norm: FiniteFloat
+
+
+class GoalSpec(BaseModel):
+    """Task goal specification and deterministic completion status."""
+
+    model_config = _STRICT_MODEL_CONFIG
+
+    instruction: StrictStr
+    target_object: StrictStr
+    destination: StrictStr
+    destination_xyz: Vec3
+    success: bool
+
+
+class SceneState(BaseModel):
+    """JSON-serializable geometric and contact snapshot of the scene."""
+
+    model_config = _STRICT_MODEL_CONFIG
+
+    scene_id: StrictStr
+    seed: StrictInt
+    step: StrictInt
+    sim_steps: StrictInt
+    objects: dict[StrictStr, ObjectState]
+    robot: RobotState
+    goal: GoalSpec
+
+
+class MoveToCall(BaseModel):
+    """Move end-effector to a Cartesian target position."""
+
+    model_config = _STRICT_MODEL_CONFIG
+
+    skill: Literal["move_to"] = "move_to"
+    target_xyz: Vec3
+    speed_scale: FiniteFloat = 0.5
+
+
+class GraspCall(BaseModel):
+    """Approach, descend, close gripper on, and lift a named target object."""
+
+    model_config = _STRICT_MODEL_CONFIG
+
+    skill: Literal["grasp"] = "grasp"
+    target: StrictStr
+    approach: Literal["top_down", "angled"] = "top_down"
+    z_offset: FiniteFloat = 0.0
+    approach_pitch_deg: FiniteFloat = 0.0
+    speed_scale: FiniteFloat = 0.5
+
+
+class PlaceCall(BaseModel):
+    """Transport held object over a destination and release it cleanly."""
+
+    model_config = _STRICT_MODEL_CONFIG
+
+    skill: Literal["place"] = "place"
+    destination: StrictStr
+    target_xyz: Vec3 | None = None
+    release_height: FiniteFloat = 0.04
+    speed_scale: FiniteFloat = 0.5
+
+
+class PushAsideCall(BaseModel):
+    """Push a named tabletop object laterally by (dx, dy)."""
+
+    model_config = _STRICT_MODEL_CONFIG
+
+    skill: Literal["push_aside"] = "push_aside"
+    target: StrictStr
+    dx: FiniteFloat
+    dy: FiniteFloat
+    speed_scale: FiniteFloat = 0.4
+
+
+SkillCall = Annotated[
+    Union[MoveToCall, GraspCall, PlaceCall, PushAsideCall],
+    Field(discriminator="skill"),
+]
+
+
+class SafetyError(BaseModel):
+    """Structured fail-closed rejection or runtime safety abort."""
+
+    model_config = _STRICT_MODEL_CONFIG
+
+    code: SafetyErrorCode
+    message: StrictStr
+    field: StrictStr | None = None
+    bounds: dict[StrictStr, list[FiniteFloat]] | None = None
+
+
+class SkillResult(BaseModel):
+    """Outcome of a single high-level skill request through SafetyGate."""
+
+    model_config = _STRICT_MODEL_CONFIG
+
+    ok: bool
+    skill: SkillCall | None
+    raw_call: dict[str, Any] | None = None
+    status: SkillStatus
+    safety_error: SafetyError | None = None
+    verifier_signal: StrictStr
+    steps_taken: StrictInt
+    duration_ms: FiniteFloat
+    state_after: SceneState
+    task_success: bool
+    keyframe_path: StrictStr | None = None
+
+
+@runtime_checkable
+class RobotEnvAdapter(Protocol):
+    """System-1 simulator adapter protocol consumed by System-2 planner."""
+
+    def reset(self, seed: int = 0) -> SceneState:
+        """Reset simulation deterministically with ``seed`` and return state."""
+        ...
+
+    def get_scene_state(self) -> SceneState:
+        """Return current geometric and contact truth."""
+        ...
+
+    def execute_skill(self, call: SkillCall | dict[str, Any]) -> SkillResult:
+        """Validate ``call`` through SafetyGate and execute one skill."""
+        ...
+
+    def render_rgb(self, camera: str = "agentview") -> np.ndarray:
+        """Render an upright (H, W, 3) uint8 RGB image from ``camera``."""
+        ...
+
+    def close(self) -> None:
+        """Release MuJoCo and offscreen OpenGL resources cleanly."""
+        ...
