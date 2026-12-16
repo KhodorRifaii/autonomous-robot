@@ -179,7 +179,13 @@ def test_system2_planner_recovers_from_malformed_json_and_safety_error() -> None
     assert seen_payloads[2]["last_error"]["code"] == "OUT_OF_WORKSPACE"
     assert "bounds" in seen_payloads[2]["last_error"]
 
-    # Bounded replan exhaustion raises PlannerError (never loops forever)
+    # Bounded replan exhaustion raises PlannerError (never loops forever), and prose-wrapped JSON is rejected
+    from robot_mem.planner import extract_json_object
+
+    with pytest.raises(ValueError):
+        extract_json_object('Here is JSON: {"skill": "grasp", "target": "red_cube"} trailing')
+    assert extract_json_object('```json\n{"skill": "grasp", "target": "red_cube"}\n```')["skill"] == "grasp"
+
     class _BadProvider:
         name = "bad"
         model = "bad-v1"
@@ -316,7 +322,7 @@ def test_provider_bounded_retries_timeout_auth_fallback_and_mlx_lazy() -> None:
     with pytest.raises(ProviderUnavailableError):
         asyncio.run(slow_groq.generate_json("Return JSON.", "{}"))
 
-    # 5. FallbackProvider logs primary failure and returns secondary metadata
+    # 5. FallbackProvider logs primary ProviderError and falls back, while propagating bugs
     fallback = FallbackProvider([gemini_bad, MockPlannerProvider()])
     sg = build_scene_graph(_make_synthetic_state())
     fb_text, fb_meta = asyncio.run(
@@ -325,6 +331,20 @@ def test_provider_bounded_retries_timeout_auth_fallback_and_mlx_lazy() -> None:
     assert '"grasp"' in fb_text
     assert fb_meta["provider"] == "mock"
     assert len(fb_meta["fallback_attempts"]) == 1
+
+    class _BuggyProvider:
+        name = "buggy"
+        model = "b"
+
+        async def generate_json(
+            self, system_prompt: str, user_payload: str, image_rgb: np.ndarray | None = None
+        ) -> tuple[str, dict[str, Any]]:
+            raise AttributeError("simulated internal bug")
+
+    with pytest.raises(AttributeError, match="simulated internal bug"):
+        asyncio.run(
+            FallbackProvider([_BuggyProvider(), MockPlannerProvider()]).generate_json("Return JSON.", "{}")
+        )
 
     # 6. MlxVlmProvider lazy import raises clear RuntimeError when mlx_vlm is absent
     mlx_provider = MlxVlmProvider()

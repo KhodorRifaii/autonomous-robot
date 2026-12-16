@@ -857,7 +857,7 @@ class FallbackProvider:
                 return raw_text, enriched
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except ProviderError as exc:
                 safe_msg = _scrub_secrets(str(exc))
                 failure_entry = {
                     "provider": getattr(provider, "name", type(provider).__name__),

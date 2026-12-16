@@ -151,11 +151,9 @@ def build_scene_graph(state: SceneState) -> dict[str, Any]:
             ):
                 relations.add("on(table)")
 
-            in_dests: set[str] = set()
             for dest_name in dest_candidates:
                 if _is_in_destination(name, obj, dest_name, state.objects[dest_name], state):
                     relations.add(f"in({dest_name})")
-                    in_dests.add(dest_name)
 
             for other_name in sorted_names:
                 if other_name == name:
@@ -164,7 +162,7 @@ def build_scene_graph(state: SceneState) -> dict[str, Any]:
                 if _is_blocked_top_by(name, obj, other_name, other, state):
                     relations.add(f"blocked_top_by({other_name})")
                 if (
-                    other_name not in in_dests
+                    f"in({other_name})" not in relations
                     and not _is_held(other_name, other, state)
                     and _aabb_surface_gap(obj, other) <= _NEAR_SURFACE_GAP_M
                 ):

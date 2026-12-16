@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from robot_mem.contracts import (
     RobotEnvAdapter,
@@ -63,37 +63,12 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant {token!r} is forbidden")
 
 
-def _find_balanced_json_object(text: str) -> str | None:
-    """Locate the first balanced top-level JSON object substring respecting string escapes."""
-    start = text.find("{")
-    if start < 0:
-        return None
-    depth = 0
-    in_string = False
-    escaped = False
-    for idx in range(start, len(text)):
-        ch = text[idx]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-        else:
-            if ch == '"':
-                in_string = True
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    return text[start : idx + 1]
-    return None
-
-
 def extract_json_object(raw_text: str) -> dict[str, Any]:
-    """Strip markdown fences, parse strict JSON (no NaN/Inf), and require a JSON object."""
+    """Strip optional markdown code fences, parse strict JSON (no NaN/Inf), require dict.
+
+    Rejects arbitrary surrounding prose or trailing junk so malformed VLM output
+    triggers bounded structured replanning instead of silent substring scraping.
+    """
     if not isinstance(raw_text, str):
         raise ValueError(f"Expected string output from provider, got {type(raw_text).__name__}")
     if len(raw_text) > _MAX_RAW_OUTPUT_CHARS:
@@ -107,17 +82,10 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
     match = _FENCE_RE.match(stripped)
     candidate = match.group(1).strip() if match else stripped
 
-    parsed: Any
     try:
         parsed = json.loads(candidate, parse_constant=_reject_json_constant)
-    except ValueError as first_err:
-        extracted = _find_balanced_json_object(candidate)
-        if extracted is None:
-            raise ValueError(f"No valid JSON object found: {first_err}") from first_err
-        try:
-            parsed = json.loads(extracted, parse_constant=_reject_json_constant)
-        except ValueError as second_err:
-            raise ValueError(f"Invalid JSON object syntax: {second_err}") from second_err
+    except ValueError as err:
+        raise ValueError(f"Invalid strict JSON output: {err}") from err
 
     if not isinstance(parsed, dict):
         raise ValueError(f"Expected top-level JSON object, got {type(parsed).__name__}")
@@ -134,7 +102,7 @@ class EpisodeStepLog(BaseModel):
     scene_graph: dict[str, Any]
     skill_call: dict[str, Any] | None = None
     skill_result: dict[str, Any] | None = None
-    provider_meta: dict[str, Any] = {}
+    provider_meta: dict[str, Any] = Field(default_factory=dict)
     planner_error: str | None = None
 
 

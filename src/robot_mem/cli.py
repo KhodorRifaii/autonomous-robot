@@ -171,7 +171,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--record-seed",
         type=int,
         default=0,
-        help="Seed index to record as MP4 (set to -1 to disable recording; default: 0).",
+        help="Seed in 0..N-1 to record as MP4 (-1 to disable recording; default: 0).",
     )
     parser.add_argument(
         "--send-image",
