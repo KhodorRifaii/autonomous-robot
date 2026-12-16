@@ -1,0 +1,477 @@
+"""Async System-2 VLM/LLM planner, strict SkillCall parser, and episode loop."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+
+from robot_mem.contracts import (
+    RobotEnvAdapter,
+    SafetyError,
+    SceneState,
+    SkillCall,
+    SkillResult,
+)
+from robot_mem.planner.prompts import build_system_prompt, build_user_payload
+from robot_mem.planner.providers import PlannerProvider, ProviderError
+from robot_mem.planner.scene_graph import build_scene_graph
+from robot_mem.sim.recorder import RolloutRecorder
+
+logger = logging.getLogger(__name__)
+
+_SKILL_CALL_ADAPTER: TypeAdapter[SkillCall] = TypeAdapter(SkillCall)
+_FENCE_RE = re.compile(r"^\s*```(?:json|JSON)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL)
+_MAX_RAW_OUTPUT_CHARS = 65_536
+_FAILED_STATUSES: frozenset[str] = frozenset(
+    {"REJECTED_BY_SAFETY", "EXECUTION_FAILED", "TIMEOUT"}
+)
+
+
+class PlannerError(RuntimeError):
+    """Raised when System2Planner exhausts bounded replans on invalid model output."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        attempts: int,
+        last_raw_output: str | None = None,
+        last_reason: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.attempts = attempts
+        self.last_raw_output = last_raw_output
+        self.last_reason = last_reason
+
+
+def _sanitize_snippet(text: str, max_len: int = 240) -> str:
+    clean = text.encode("utf-8", "replace").decode("utf-8")
+    if len(clean) > max_len:
+        return clean[:max_len] + "...<truncated>"
+    return clean
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant {token!r} is forbidden")
+
+
+def _find_balanced_json_object(text: str) -> str | None:
+    """Locate the first balanced top-level JSON object substring respecting string escapes."""
+    start = text.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    in_string = False
+    escaped = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start : idx + 1]
+    return None
+
+
+def extract_json_object(raw_text: str) -> dict[str, Any]:
+    """Strip markdown fences, parse strict JSON (no NaN/Inf), and require a JSON object."""
+    if not isinstance(raw_text, str):
+        raise ValueError(f"Expected string output from provider, got {type(raw_text).__name__}")
+    if len(raw_text) > _MAX_RAW_OUTPUT_CHARS:
+        raise ValueError(
+            f"Provider output length {len(raw_text)} exceeds limit {_MAX_RAW_OUTPUT_CHARS}"
+        )
+    stripped = raw_text.strip()
+    if not stripped:
+        raise ValueError("Provider returned empty output")
+
+    match = _FENCE_RE.match(stripped)
+    candidate = match.group(1).strip() if match else stripped
+
+    parsed: Any
+    try:
+        parsed = json.loads(candidate, parse_constant=_reject_json_constant)
+    except ValueError as first_err:
+        extracted = _find_balanced_json_object(candidate)
+        if extracted is None:
+            raise ValueError(f"No valid JSON object found: {first_err}") from first_err
+        try:
+            parsed = json.loads(extracted, parse_constant=_reject_json_constant)
+        except ValueError as second_err:
+            raise ValueError(f"Invalid JSON object syntax: {second_err}") from second_err
+
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected top-level JSON object, got {type(parsed).__name__}")
+    return parsed
+
+
+class EpisodeStepLog(BaseModel):
+    """Structured per-step trace written to JSONL and retained in EpisodeTrace."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    seed: int
+    step_index: int
+    scene_graph: dict[str, Any]
+    skill_call: dict[str, Any] | None = None
+    skill_result: dict[str, Any] | None = None
+    provider_meta: dict[str, Any] = {}
+    planner_error: str | None = None
+
+
+class EpisodeTrace(BaseModel):
+    """Summary and per-step trace of one headless System-2 + System-1 episode."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    seed: int
+    scene_id: str
+    task_success: bool
+    steps_executed: int
+    safety_violations: int
+    total_planner_latency_ms: float
+    avg_planner_latency_ms: float
+    providers_used: list[str]
+    mp4_path: str | None = None
+    jsonl_path: str | None = None
+    error: str | None = None
+    steps: list[EpisodeStepLog]
+
+
+class System2Planner:
+    """Async System-2 VLM/LLM planner with strict SkillCall validation & bounded replanning."""
+
+    def __init__(
+        self,
+        provider: PlannerProvider,
+        *,
+        max_replans_per_step: int = 3,
+        workspace_bounds: dict[str, list[float]] | None = None,
+        max_history: int = 5,
+    ) -> None:
+        if (
+            isinstance(max_replans_per_step, bool)
+            or not isinstance(max_replans_per_step, int)
+            or max_replans_per_step < 1
+        ):
+            raise ValueError("max_replans_per_step must be an integer >= 1")
+        if isinstance(max_history, bool) or not isinstance(max_history, int) or max_history < 0:
+            raise ValueError("max_history must be a non-negative integer")
+        self.provider = provider
+        self.max_replans_per_step = max_replans_per_step
+        self.workspace_bounds = workspace_bounds
+        self.max_history = max_history
+
+    async def plan_next(
+        self,
+        state: SceneState,
+        history: list[SkillResult],
+        last_error: SafetyError | None = None,
+        image_rgb: np.ndarray | None = None,
+    ) -> tuple[SkillCall, dict[str, Any]]:
+        """Generate and validate the next ``SkillCall`` for ``state``.
+
+        Returns:
+            ``(skill_call, provider_meta)`` where ``provider_meta`` contains
+            ``provider``, ``model``, ``latency_ms``, ``tokens``, and ``replan_attempts``.
+
+        Raises:
+            PlannerError: If the model fails to emit valid ``SkillCall`` JSON within
+                ``max_replans_per_step`` attempts.
+            ProviderError: If the underlying provider fails after its own bounded retries.
+        """
+        scene_graph = build_scene_graph(state)
+        system_prompt = build_system_prompt(self.workspace_bounds)
+
+        parse_feedback: str | None = None
+        last_raw: str | None = None
+        last_reason = ""
+        total_latency_ms = 0.0
+        total_tokens = {"prompt": 0, "completion": 0, "total": 0}
+        last_meta: dict[str, Any] = {}
+
+        for attempt in range(1, self.max_replans_per_step + 1):
+            user_payload = build_user_payload(
+                scene_graph,
+                history,
+                last_error=last_error,
+                parse_feedback=parse_feedback,
+                max_history=self.max_history,
+            )
+            try:
+                raw_text, meta = await self.provider.generate_json(
+                    system_prompt,
+                    user_payload,
+                    image_rgb=image_rgb,
+                )
+            except asyncio.CancelledError:
+                raise
+
+            last_raw = raw_text
+            last_meta = dict(meta)
+            total_latency_ms += float(meta.get("latency_ms", 0.0) or 0.0)
+            tok = meta.get("tokens")
+            if isinstance(tok, dict):
+                total_tokens["prompt"] += int(tok.get("prompt", 0) or 0)
+                total_tokens["completion"] += int(tok.get("completion", 0) or 0)
+                total_tokens["total"] += int(tok.get("total", 0) or 0)
+
+            try:
+                parsed_dict = extract_json_object(raw_text)
+                skill_call: SkillCall = _SKILL_CALL_ADAPTER.validate_python(parsed_dict)
+            except (ValueError, ValidationError) as exc:
+                if isinstance(exc, ValidationError) and exc.errors():
+                    first = exc.errors()[0]
+                    loc = ".".join(str(p) for p in first.get("loc", ()))
+                    msg = first.get("msg", str(exc))
+                    last_reason = f"Schema validation error at '{loc}': {msg}" if loc else f"Schema validation error: {msg}"
+                else:
+                    last_reason = str(exc)
+                last_reason = _sanitize_snippet(last_reason, max_len=240)
+                parse_feedback = (
+                    f"Previous output was invalid ({last_reason}). "
+                    "Return ONLY a single strict JSON object matching one allowed SkillCall "
+                    "(move_to, grasp, place, or push_aside) with no extra keys or prose."
+                )
+                logger.warning(
+                    "planner_parse_retry attempt=%d/%d provider=%s reason=%s",
+                    attempt,
+                    self.max_replans_per_step,
+                    last_meta.get("provider", getattr(self.provider, "name", "unknown")),
+                    last_reason,
+                )
+                continue
+
+            combined_meta = dict(last_meta)
+            combined_meta["latency_ms"] = round(total_latency_ms, 2)
+            combined_meta["tokens"] = total_tokens
+            combined_meta["replan_attempts"] = attempt
+            return skill_call, combined_meta
+
+        raise PlannerError(
+            f"System2Planner failed to obtain a valid SkillCall after "
+            f"{self.max_replans_per_step} attempts (last error: {last_reason})",
+            attempts=self.max_replans_per_step,
+            last_raw_output=_sanitize_snippet(last_raw or "", max_len=240),
+            last_reason=last_reason,
+        )
+
+
+def _append_jsonl_line(
+    jsonl_path: Path,
+    record: dict[str, Any],
+    *,
+    root_dir: Path | None = None,
+) -> None:
+    """Append one strict JSON line safely, refusing symlinks and root escapes."""
+    raw = str(jsonl_path)
+    if not raw or "\x00" in raw:
+        raise ValueError("jsonl_path must be a non-empty path without null bytes")
+    if ".." in jsonl_path.parts:
+        raise ValueError("jsonl_path must not contain parent-directory traversal ('..')")
+    if jsonl_path.is_symlink():
+        raise ValueError(f"Refusing to write to symlinked JSONL path: {jsonl_path}")
+
+    resolved = jsonl_path.resolve()
+    if root_dir is not None:
+        resolved_root = root_dir.resolve()
+        try:
+            resolved.relative_to(resolved_root)
+        except ValueError as exc:
+            raise ValueError(
+                f"jsonl_path '{resolved}' escapes allowed root_dir '{resolved_root}'"
+            ) from exc
+
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(resolved), flags, 0o644)
+    try:
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+    with fh:
+        fh.write(line)
+        fh.flush()
+
+
+async def run_episode(
+    adapter: RobotEnvAdapter,
+    planner: System2Planner,
+    seed: int,
+    max_steps: int = 12,
+    record_mp4_path: Path | None = None,
+    *,
+    record_root_dir: Path | None = None,
+    jsonl_path: Path | None = None,
+    jsonl_root_dir: Path | None = None,
+    send_image: bool = False,
+    close_adapter: bool = True,
+) -> EpisodeTrace:
+    """Run one bounded System-2 -> SafetyGate -> System-1 episode cleanly.
+
+    Stops immediately on ``state.goal.success`` (``task_success=True``), appends
+    every step to ``jsonl_path`` when given, and guarantees recorder detach/close
+    and ``adapter.close()`` inside ``finally``.
+    """
+    if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 1:
+        raise ValueError("max_steps must be an integer >= 1")
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError("seed must be an integer")
+
+    recorder: RolloutRecorder | None = None
+    recorder_attached = False
+    steps_log: list[EpisodeStepLog] = []
+    history: list[SkillResult] = []
+    last_error: SafetyError | None = None
+    safety_violations = 0
+    total_latency_ms = 0.0
+    planner_calls = 0
+    providers_used: list[str] = []
+    episode_error: str | None = None
+    scene_id = f"seed_{seed}"
+    task_success = False
+
+    try:
+        if record_mp4_path is not None:
+            recorder = RolloutRecorder(
+                record_mp4_path,
+                fps=20,
+                capture_every=2,
+                root_dir=record_root_dir,
+            )
+            if hasattr(adapter, "attach_recorder"):
+                adapter.attach_recorder(recorder)  # type: ignore[attr-defined]
+                recorder_attached = True
+
+        state = adapter.reset(seed=seed)
+        scene_id = state.scene_id
+        task_success = bool(state.goal.success)
+
+        for step_idx in range(max_steps):
+            if state.goal.success:
+                task_success = True
+                break
+
+            scene_graph = build_scene_graph(state)
+            image_rgb: np.ndarray | None = None
+            if send_image:
+                image_rgb = adapter.render_rgb()
+
+            try:
+                skill_call, provider_meta = await planner.plan_next(
+                    state,
+                    history,
+                    last_error=last_error,
+                    image_rgb=image_rgb,
+                )
+            except asyncio.CancelledError:
+                raise
+            except (PlannerError, ProviderError) as exc:
+                episode_error = str(exc)
+                err_step = EpisodeStepLog(
+                    seed=seed,
+                    step_index=step_idx,
+                    scene_graph=scene_graph,
+                    skill_call=None,
+                    skill_result=None,
+                    provider_meta={},
+                    planner_error=episode_error,
+                )
+                steps_log.append(err_step)
+                if jsonl_path is not None:
+                    _append_jsonl_line(
+                        jsonl_path, err_step.model_dump(), root_dir=jsonl_root_dir
+                    )
+                break
+
+            planner_calls += 1
+            total_latency_ms += float(provider_meta.get("latency_ms", 0.0) or 0.0)
+            prov_tag = f"{provider_meta.get('provider', 'unknown')}:{provider_meta.get('model', 'unknown')}"
+            if prov_tag not in providers_used:
+                providers_used.append(prov_tag)
+
+            result = adapter.execute_skill(skill_call)
+            history.append(result)
+
+            if result.status == "REJECTED_BY_SAFETY" or result.safety_error is not None:
+                safety_violations += 1
+
+            if result.status in _FAILED_STATUSES:
+                last_error = result.safety_error
+            else:
+                last_error = None
+
+            step_entry = EpisodeStepLog(
+                seed=seed,
+                step_index=step_idx,
+                scene_graph=scene_graph,
+                skill_call=skill_call.model_dump(),
+                skill_result=result.model_dump(),
+                provider_meta=provider_meta,
+                planner_error=None,
+            )
+            steps_log.append(step_entry)
+            if jsonl_path is not None:
+                _append_jsonl_line(
+                    jsonl_path, step_entry.model_dump(), root_dir=jsonl_root_dir
+                )
+
+            state = result.state_after
+            task_success = bool(state.goal.success or result.task_success)
+            if task_success:
+                break
+    finally:
+        if recorder_attached and hasattr(adapter, "attach_recorder"):
+            try:
+                adapter.attach_recorder(None)  # type: ignore[attr-defined]
+            except Exception:
+                logger.exception("Failed to detach RolloutRecorder")
+        if recorder is not None:
+            try:
+                recorder.close()
+            except Exception:
+                logger.exception("Failed to close RolloutRecorder")
+        if close_adapter:
+            try:
+                adapter.close()
+            except Exception:
+                logger.exception("Failed to close RobotEnvAdapter")
+
+    avg_latency = (total_latency_ms / planner_calls) if planner_calls > 0 else 0.0
+    return EpisodeTrace(
+        seed=seed,
+        scene_id=scene_id,
+        task_success=task_success,
+        steps_executed=len(history),
+        safety_violations=safety_violations,
+        total_planner_latency_ms=round(total_latency_ms, 2),
+        avg_planner_latency_ms=round(avg_latency, 2),
+        providers_used=providers_used,
+        mp4_path=str(recorder.output_path) if recorder is not None else None,
+        jsonl_path=str(jsonl_path.resolve()) if jsonl_path is not None else None,
+        error=episode_error,
+        steps=steps_log,
+    )
