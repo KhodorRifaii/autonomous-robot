@@ -1,17 +1,32 @@
-"""End-to-end Phase 1 headless CLI runner for System-2 + SafetyGate + System-1."""
+"""End-to-end Phase 1 & Phase 2 headless CLI runner and side-by-side MP4 composer."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import math
 import os
 import platform
+import shutil
 import stat
 import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
+import imageio
+import numpy as np
+from PIL import Image, ImageDraw
+
+from robot_mem.contracts import ScenarioName
+from robot_mem.memory import (
+    EpisodicMemoryStore,
+    FailureDiagnostician,
+    MemoryRetriever,
+    validate_db_path,
+)
 from robot_mem.planner.providers import (
     SUPPORTED_PROVIDERS,
     ProviderError,
@@ -23,6 +38,48 @@ from robot_mem.planner.system2 import EpisodeTrace, System2Planner, run_episode
 _MACOS_ALLOWED_SYSTEM_SYMLINKS: frozenset[Path] = frozenset(
     {Path("/tmp"), Path("/var"), Path("/etc")}
 )
+_BARE_TMP_DIRS: frozenset[Path] = frozenset({Path("/tmp"), Path("/private/tmp")})
+
+PHASE2_DEFAULT_SCENARIOS: tuple[ScenarioName, ...] = (
+    "blocking_obstacle",
+    "mid_reach_nudge",
+    "slippery_grasp",
+    "swapped_layout",
+)
+_ALL_SCENARIOS: frozenset[str] = frozenset({"clean", *PHASE2_DEFAULT_SCENARIOS})
+
+
+def _check_parent_chain_no_unsafe_symlinks(parent: Path) -> None:
+    """Reject symlinked parent components except macOS /tmp, /var, /etc as non-final ancestors."""
+    abs_parent = parent if parent.is_absolute() else (Path.cwd() / parent)
+    is_darwin = platform.system() == "Darwin"
+    current = Path(abs_parent.anchor) if abs_parent.anchor else Path("/")
+    parts = abs_parent.parts[1:] if abs_parent.anchor else abs_parent.parts
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            if is_darwin and current in _MACOS_ALLOWED_SYSTEM_SYMLINKS and current != abs_parent:
+                continue
+            raise ValueError(f"Refusing symlinked parent directory component: {current}")
+        if current.exists() and not current.is_dir():
+            raise ValueError(f"Parent path component is not a directory: {current}")
+
+
+def _check_target_not_symlink_or_hardlink(target: Path) -> None:
+    if target.is_symlink():
+        raise ValueError(f"Refusing symlinked output file: {target}")
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Refusing symlinked output file: {target}")
+    if stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"Output file path is an existing directory: {target}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Refusing non-regular output file: {target}")
+    if st.st_nlink > 1:
+        raise ValueError(f"Refusing hard-linked output file (nlink={st.st_nlink}): {target}")
 
 
 def prepare_output_dir(raw_output_dir: str | Path) -> Path:
@@ -45,7 +102,7 @@ def prepare_output_dir(raw_output_dir: str | Path) -> Path:
     for part in abs_unnormalized.parts[1:] if abs_unnormalized.anchor else abs_unnormalized.parts:
         current = current / part
         if current.is_symlink():
-            if is_darwin and current in _MACOS_ALLOWED_SYSTEM_SYMLINKS:
+            if is_darwin and current in _MACOS_ALLOWED_SYSTEM_SYMLINKS and current != abs_unnormalized:
                 continue
             raise ValueError(f"Refusing symlinked output directory component: {current}")
         if current.exists() and not current.is_dir():
@@ -58,7 +115,7 @@ def prepare_output_dir(raw_output_dir: str | Path) -> Path:
     resolved_root = abs_unnormalized.resolve()
     if not resolved_root.is_dir():
         raise ValueError(f"Resolved output_dir is not a directory: {resolved_root}")
-    if resolved_root in {Path("/tmp"), Path("/private/tmp")}:
+    if resolved_root in _BARE_TMP_DIRS:
         raise ValueError(
             "Refusing bare /tmp as output_dir; specify a dedicated subdirectory such as /tmp/robot_phase1"
         )
@@ -76,16 +133,7 @@ def _validate_child_output_path(output_root: Path, filename: str) -> Path:
     ):
         raise ValueError(f"Unsafe output filename: {filename!r}")
     candidate = output_root / filename
-    if candidate.is_symlink():
-        raise ValueError(f"Refusing to overwrite symlinked output file: {candidate}")
-    if candidate.exists():
-        if candidate.is_dir():
-            raise ValueError(f"Output file path is an existing directory: {candidate}")
-        st = os.lstat(candidate)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
-            raise ValueError(
-                f"Refusing non-regular or hard-linked output file (nlink={st.st_nlink}): {candidate}"
-            )
+    _check_target_not_symlink_or_hardlink(candidate)
     resolved = candidate.resolve()
     try:
         resolved.relative_to(output_root)
@@ -96,24 +144,226 @@ def _validate_child_output_path(output_root: Path, filename: str) -> Path:
     return resolved
 
 
-def _init_empty_jsonl(jsonl_path: Path) -> None:
-    if jsonl_path.is_symlink():
-        raise ValueError(f"Refusing to overwrite symlinked JSONL file: {jsonl_path}")
+def _init_empty_file_0600(file_path: Path) -> None:
+    _check_target_not_symlink_or_hardlink(file_path)
     flags = os.O_WRONLY | os.O_CREAT
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    fd = os.open(str(jsonl_path), flags, 0o600)
+    fd = os.open(str(file_path), flags, 0o600)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
             raise ValueError(
-                f"Refusing non-regular or hard-linked JSONL file (nlink={st.st_nlink}): {jsonl_path}"
+                f"Refusing non-regular or hard-linked output file (nlink={st.st_nlink}): {file_path}"
             )
         if hasattr(os, "fchmod"):
             os.fchmod(fd, 0o600)
         os.ftruncate(fd, 0)
     finally:
         os.close(fd)
+
+
+def _write_json_file_0600(file_path: Path, data: dict[str, Any]) -> None:
+    _check_target_not_symlink_or_hardlink(file_path)
+    payload = json.dumps(data, indent=2, allow_nan=False) + "\n"
+    flags = os.O_WRONLY | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(file_path), flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            raise ValueError(
+                f"Refusing non-regular or hard-linked JSON file (nlink={st.st_nlink}): {file_path}"
+            )
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        os.ftruncate(fd, 0)
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+    with fh:
+        fh.write(payload)
+        fh.flush()
+
+
+def _validate_mp4_output_path(output_mp4: str | Path, root_dir: str | Path | None) -> Path:
+    if isinstance(output_mp4, bool) or not isinstance(output_mp4, (str, Path)):
+        raise ValueError("output_mp4 must be a string or pathlib.Path")
+    raw = str(output_mp4).strip()
+    if not raw or "\x00" in raw:
+        raise ValueError("output_mp4 must be a non-empty path without null bytes")
+    path = Path(raw)
+    if ".." in path.parts:
+        raise ValueError("output_mp4 must not contain parent-directory traversal ('..')")
+    if not path.name or path.name.startswith("-"):
+        raise ValueError("output_mp4 filename must not be empty or start with '-'")
+    if path.suffix.lower() != ".mp4":
+        raise ValueError(f"output_mp4 must end with '.mp4', got {path.suffix!r}")
+
+    if root_dir is not None:
+        resolved_root = prepare_output_dir(root_dir)
+        cand_unres = path if path.is_absolute() else (resolved_root / path)
+        _check_parent_chain_no_unsafe_symlinks(cand_unres.parent)
+        _check_target_not_symlink_or_hardlink(cand_unres)
+        cand = cand_unres.resolve()
+        try:
+            cand.relative_to(resolved_root)
+        except ValueError as exc:
+            raise ValueError(
+                f"output_mp4 '{cand}' escapes allowed root_dir '{resolved_root}'"
+            ) from exc
+        if cand == resolved_root or cand.parent in _BARE_TMP_DIRS:
+            raise ValueError("output_mp4 must point to a file inside a dedicated subdirectory")
+        _check_target_not_symlink_or_hardlink(cand)
+        return cand
+
+    abs_unres = path if path.is_absolute() else (Path.cwd() / path)
+    if abs_unres.parent in _BARE_TMP_DIRS:
+        raise ValueError("Refusing bare /tmp as MP4 output directory; use a dedicated subdirectory")
+    _check_parent_chain_no_unsafe_symlinks(abs_unres.parent)
+    if abs_unres.parent.resolve() in _BARE_TMP_DIRS:
+        raise ValueError("Refusing bare /tmp as MP4 output directory; use a dedicated subdirectory")
+    _check_target_not_symlink_or_hardlink(abs_unres)
+    return abs_unres.resolve()
+
+
+def _read_mp4_frames(mp4_path: Path, *, max_frames: int) -> list[np.ndarray]:
+    if not mp4_path.exists():
+        raise FileNotFoundError(f"Input MP4 not found: {mp4_path}")
+    reader = imageio.get_reader(str(mp4_path))
+    frames: list[np.ndarray] = []
+    try:
+        for frame in reader:
+            arr = np.asarray(frame)
+            if arr.ndim == 2:
+                arr = np.stack([arr, arr, arr], axis=-1)
+            elif arr.ndim == 3 and arr.shape[2] == 4:
+                arr = arr[:, :, :3]
+            if arr.ndim != 3 or arr.shape[2] != 3:
+                raise ValueError(f"Unexpected video frame shape {arr.shape} in {mp4_path}")
+            frames.append(np.ascontiguousarray(arr, dtype=np.uint8))
+            if len(frames) >= max_frames:
+                break
+    finally:
+        reader.close()
+    if not frames:
+        raise ValueError(f"Input MP4 contains 0 frames: {mp4_path}")
+    return frames
+
+
+def compose_side_by_side_mp4(
+    left_mp4: str | Path,
+    right_mp4: str | Path,
+    output_mp4: str | Path,
+    *,
+    left_label: str = "Trial 1: Failure -> Recovery",
+    right_label: str = "Trial 2: Memory First-Try",
+    root_dir: str | Path | None = None,
+    fps: int = 20,
+    max_frames: int = 600,
+) -> Path:
+    """Compose two rollout MP4s side-by-side with labeled dark header & atomic commit."""
+    if isinstance(fps, bool) or not isinstance(fps, int) or fps <= 0:
+        raise ValueError("fps must be a positive integer")
+    if isinstance(max_frames, bool) or not isinstance(max_frames, int) or max_frames < 1:
+        raise ValueError("max_frames must be an integer >= 1")
+
+    resolved_out = _validate_mp4_output_path(output_mp4, root_dir)
+    left_frames = _read_mp4_frames(Path(left_mp4), max_frames=max_frames)
+    right_frames = _read_mp4_frames(Path(right_mp4), max_frames=max_frames)
+
+    h1, w1 = left_frames[0].shape[:2]
+    h2, w2 = right_frames[0].shape[:2]
+    panel_h = max(h1, h2)
+    if panel_h % 2 != 0:
+        panel_h += 1
+    panel_w = max(w1, w2)
+    if panel_w % 2 != 0:
+        panel_w += 1
+
+    header_h = 28
+    divider_w = 4
+    total_w = panel_w * 2 + divider_w
+    total_h = header_h + panel_h
+
+    # Pre-render static 28px dark header bar once
+    header_img = Image.new("RGB", (total_w, header_h), color=(24, 26, 32))
+    draw = ImageDraw.Draw(header_img)
+    draw.rectangle([(panel_w, 0), (panel_w + divider_w - 1, header_h - 1)], fill=(59, 130, 246))
+    safe_left = left_label.encode("utf-8", errors="replace").decode("utf-8")[:46]
+    safe_right = right_label.encode("utf-8", errors="replace").decode("utf-8")[:46]
+    draw.text((8, 8), safe_left, fill=(248, 250, 252))
+    draw.text((panel_w + divider_w + 8, 8), safe_right, fill=(134, 239, 172))
+    header_arr = np.asarray(header_img, dtype=np.uint8)
+    divider_col = np.full((panel_h, divider_w, 3), (59, 130, 246), dtype=np.uint8)
+
+    def _fit_panel(frame: np.ndarray) -> np.ndarray:
+        if frame.shape[0] == panel_h and frame.shape[1] == panel_w:
+            return frame
+        resized = Image.fromarray(frame, mode="RGB").resize(
+            (panel_w, panel_h), resample=Image.Resampling.BILINEAR
+        )
+        return np.asarray(resized, dtype=np.uint8)
+
+    total_frames = min(max(len(left_frames), len(right_frames)), max_frames)
+
+    _check_parent_chain_no_unsafe_symlinks(resolved_out.parent)
+    resolved_out.parent.mkdir(parents=True, exist_ok=True)
+    _check_parent_chain_no_unsafe_symlinks(resolved_out.parent)
+    _check_target_not_symlink_or_hardlink(resolved_out)
+
+    staging_dir = Path(tempfile.mkdtemp(prefix=".sbs_stage_", dir=str(resolved_out.parent)))
+    tmp_path: Path | None = None
+    writer: Any | None = None
+    try:
+        os.chmod(staging_dir, 0o700)
+        fd, raw_tmp = tempfile.mkstemp(prefix="side_by_side_", suffix=".mp4", dir=str(staging_dir))
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+        tmp_path = Path(raw_tmp)
+
+        writer = imageio.get_writer(
+            str(tmp_path),
+            fps=fps,
+            codec="libx264",
+            format="FFMPEG",
+            macro_block_size=1,
+        )
+        for idx in range(total_frames):
+            lf = _fit_panel(left_frames[min(idx, len(left_frames) - 1)])
+            rf = _fit_panel(right_frames[min(idx, len(right_frames) - 1)])
+            body = np.concatenate([lf, divider_col, rf], axis=1)
+            canvas = np.concatenate([header_arr, body], axis=0)
+            assert canvas.shape == (total_h, total_w, 3)
+            writer.append_data(np.ascontiguousarray(canvas, dtype=np.uint8))
+        writer.close()
+        writer = None
+
+        _check_parent_chain_no_unsafe_symlinks(resolved_out.parent)
+        _check_target_not_symlink_or_hardlink(resolved_out)
+        st = os.lstat(tmp_path)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            raise ValueError(f"Staged side-by-side MP4 is invalid: {tmp_path}")
+        os.chmod(tmp_path, 0o600)
+        os.replace(str(tmp_path), str(resolved_out))
+        tmp_path = None
+        return resolved_out
+    finally:
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception:
+                pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 def _positive_int(value: str) -> int:
@@ -146,10 +396,33 @@ def _positive_float(value: str) -> float:
     return parsed
 
 
+def _parse_scenarios_arg(raw_scenarios: str | None) -> list[ScenarioName]:
+    if not raw_scenarios:
+        return list(PHASE2_DEFAULT_SCENARIOS)
+    items = [s.strip() for s in raw_scenarios.split(",") if s.strip()]
+    if not items:
+        raise ValueError("--scenarios must name at least one valid scenario")
+    out: list[ScenarioName] = []
+    for item in items:
+        if item not in _ALL_SCENARIOS:
+            raise ValueError(
+                f"Unknown scenario {item!r}. Choose from: {', '.join(sorted(_ALL_SCENARIOS))}"
+            )
+        if item not in out:
+            out.append(item)  # type: ignore[arg-type]
+    return out
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m robot_mem.cli",
-        description="Run headless Phase 1 pick-and-place episodes with System2Planner + SafetyGate.",
+        description="Run headless Phase 1 or Phase 2 (Arm 0 vs Arm 2 memory) pick-and-place episodes.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("phase1", "phase2"),
+        default="phase1",
+        help="Execution mode: phase1 (default unperturbed seeds) or phase2 (Arm 0 vs Arm 2 perturbation benchmark).",
     )
     parser.add_argument(
         "--provider",
@@ -177,24 +450,38 @@ def build_parser() -> argparse.ArgumentParser:
         "--seeds",
         type=_positive_int,
         default=10,
-        help="Number of sequential seeds 0..N-1 to execute (default: 10).",
+        help="Phase 1: number of sequential seeds 0..N-1 to execute (default: 10).",
+    )
+    parser.add_argument(
+        "--trials",
+        type=_positive_int,
+        default=3,
+        help="Phase 2: number of matched sequential trials (seeds 0..T-1) per scenario (default: 3).",
+    )
+    parser.add_argument(
+        "--scenarios",
+        default=None,
+        help=(
+            "Phase 2: comma-separated perturbation scenarios "
+            "(default: blocking_obstacle,mid_reach_nudge,slippery_grasp,swapped_layout)."
+        ),
     )
     parser.add_argument(
         "--max-steps",
         type=_positive_int,
-        default=12,
-        help="Maximum System-2 skill steps per episode (default: 12).",
+        default=None,
+        help="Maximum System-2 skill steps per episode (default: 12 for phase1, 8 for phase2).",
     )
     parser.add_argument(
         "--output-dir",
         default="/tmp/robot_phase1",
-        help="Directory for JSONL traces and MP4 rollout (default: /tmp/robot_phase1).",
+        help="Directory for JSONL traces, memory DBs, and MP4 rollouts (default: /tmp/robot_phase1).",
     )
     parser.add_argument(
         "--record-seed",
         type=int,
         default=0,
-        help="Seed in 0..N-1 to record as MP4 (-1 to disable recording; default: 0).",
+        help="Phase 1: seed in 0..N-1 to record as MP4 (-1 to disable recording; default: 0).",
     )
     parser.add_argument(
         "--send-image",
@@ -267,10 +554,124 @@ def _format_summary_table(
     return "\n".join(lines)
 
 
-async def _run_batch(args: argparse.Namespace, output_root: Path) -> tuple[list[EpisodeTrace], Path, Path | None]:
+def _compute_arm_metrics(traces: Sequence[EpisodeTrace]) -> dict[str, Any]:
+    n = len(traces)
+    succ = sum(1 for t in traces if t.task_success)
+    trial2_plus = [t for t in traces if t.seed >= 1]
+    ft2_succ = sum(1 for t in trial2_plus if t.first_try_success)
+    failed = [t for t in traces if t.had_failure]
+    recovered = sum(1 for t in failed if t.recovered_after_failure)
+    safety_v = sum(t.safety_violations for t in traces)
+    avg_steps = (sum(t.steps_executed for t in traces) / n) if n > 0 else 0.0
+    return {
+        "episodes": n,
+        "successes": succ,
+        "success_rate": round(succ / n, 4) if n > 0 else 0.0,
+        "trial2_plus_count": len(trial2_plus),
+        "first_try_success_trial2_plus": ft2_succ,
+        "first_try_rate_trial2_plus": (
+            round(ft2_succ / len(trial2_plus), 4) if trial2_plus else 0.0
+        ),
+        "episodes_with_failure": len(failed),
+        "recovered_after_failure": recovered,
+        "recovery_rate": round(recovered / len(failed), 4) if failed else 1.0,
+        "avg_steps": round(avg_steps, 2),
+        "safety_violations": safety_v,
+    }
+
+
+def _format_phase2_table(
+    per_scenario: dict[str, dict[str, dict[str, Any]]],
+    overall_arm0: dict[str, Any],
+    overall_arm2: dict[str, Any],
+    *,
+    sbs_mp4_path: Path | None,
+    summary_json_path: Path,
+) -> str:
+    headers = [
+        "Scenario",
+        "Arm0 Succ",
+        "Arm2 Succ",
+        "Arm2 1stTry(T2+)",
+        "Arm2 Recov",
+        "Arm0 Steps",
+        "Arm2 Steps",
+        "SafetyViol",
+    ]
+    rows: list[list[str]] = []
+    for scenario, arms in per_scenario.items():
+        a0 = arms["arm0"]
+        a2 = arms["arm2"]
+        t2_str = (
+            f"{a2['first_try_success_trial2_plus']}/{a2['trial2_plus_count']}"
+            if a2["trial2_plus_count"] > 0
+            else "n/a"
+        )
+        rec_str = (
+            f"{a2['recovered_after_failure']}/{a2['episodes_with_failure']}"
+            if a2["episodes_with_failure"] > 0
+            else "n/a"
+        )
+        rows.append(
+            [
+                scenario,
+                f"{a0['successes']}/{a0['episodes']} ({a0['success_rate'] * 100:.0f}%)",
+                f"{a2['successes']}/{a2['episodes']} ({a2['success_rate'] * 100:.0f}%)",
+                t2_str,
+                rec_str,
+                f"{a0['avg_steps']:.2f}",
+                f"{a2['avg_steps']:.2f}",
+                str(a0["safety_violations"] + a2["safety_violations"]),
+            ]
+        )
+
+    tot_t2 = (
+        f"{overall_arm2['first_try_success_trial2_plus']}/{overall_arm2['trial2_plus_count']}"
+        if overall_arm2["trial2_plus_count"] > 0
+        else "n/a"
+    )
+    tot_rec = (
+        f"{overall_arm2['recovered_after_failure']}/{overall_arm2['episodes_with_failure']}"
+        if overall_arm2["episodes_with_failure"] > 0
+        else "n/a"
+    )
+    rows.append(
+        [
+            "OVERALL",
+            f"{overall_arm0['successes']}/{overall_arm0['episodes']} ({overall_arm0['success_rate'] * 100:.1f}%)",
+            f"{overall_arm2['successes']}/{overall_arm2['episodes']} ({overall_arm2['success_rate'] * 100:.1f}%)",
+            tot_t2,
+            tot_rec,
+            f"{overall_arm0['avg_steps']:.2f}",
+            f"{overall_arm2['avg_steps']:.2f}",
+            str(overall_arm0["safety_violations"] + overall_arm2["safety_violations"]),
+        ]
+    )
+
+    widths = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(headers)]
+    sep = "+-" + "-+-".join("-" * w for w in widths) + "-+"
+    lines = [
+        sep,
+        "| " + " | ".join(h.ljust(widths[i]) for i, h in enumerate(headers)) + " |",
+        sep,
+    ]
+    for idx, r in enumerate(rows):
+        if idx == len(rows) - 1:
+            lines.append(sep)
+        lines.append("| " + " | ".join(r[i].ljust(widths[i]) for i in range(len(headers))) + " |")
+    lines.append(sep)
+    lines.append(f"side_by_side_mp4 : {sbs_mp4_path if sbs_mp4_path is not None else 'none'}")
+    lines.append(f"summary_json     : {summary_json_path}")
+    return "\n".join(lines)
+
+
+async def _run_batch(
+    args: argparse.Namespace, output_root: Path
+) -> tuple[list[EpisodeTrace], Path, Path | None]:
     # Lazy import SimAdapter after CLI validation & credential preflight succeed.
     from robot_mem.sim import SimAdapter
 
+    max_steps = args.max_steps if args.max_steps is not None else 12
     provider = create_provider(
         args.provider,
         model=args.model,
@@ -282,7 +683,7 @@ async def _run_batch(args: argparse.Namespace, output_root: Path) -> tuple[list[
     planner = System2Planner(provider=provider)
 
     jsonl_path = _validate_child_output_path(output_root, "episodes.jsonl")
-    _init_empty_jsonl(jsonl_path)
+    _init_empty_file_0600(jsonl_path)
 
     recorded_mp4_path: Path | None = None
     traces: list[EpisodeTrace] = []
@@ -298,7 +699,7 @@ async def _run_batch(args: argparse.Namespace, output_root: Path) -> tuple[list[
             adapter,
             planner,
             seed=seed,
-            max_steps=args.max_steps,
+            max_steps=max_steps,
             record_mp4_path=mp4_for_seed,
             record_root_dir=output_root,
             jsonl_path=jsonl_path,
@@ -311,17 +712,191 @@ async def _run_batch(args: argparse.Namespace, output_root: Path) -> tuple[list[
     return traces, jsonl_path, recorded_mp4_path
 
 
+async def _run_phase2_benchmark(
+    args: argparse.Namespace,
+    output_root: Path,
+    scenarios: list[ScenarioName],
+) -> tuple[dict[str, Any], str, bool]:
+    from robot_mem.sim import SimAdapter
+
+    max_steps = args.max_steps if args.max_steps is not None else 8
+    trials = int(args.trials)
+
+    # Fair Arm 0 vs Arm 2: identical base planner (naive_baseline=True for mock), matched seeds & bounds.
+    base_provider = create_provider(
+        args.provider,
+        model=args.model,
+        fallback_provider=args.fallback_provider,
+        fallback_model=args.fallback_model,
+        timeout_s=args.timeout,
+        max_retries=args.max_retries,
+        naive_baseline=True,
+    )
+    planner = System2Planner(provider=base_provider)
+
+    arm0_jsonl = _validate_child_output_path(output_root, "arm0_episodes.jsonl")
+    arm2_jsonl = _validate_child_output_path(output_root, "arm2_episodes.jsonl")
+    _init_empty_file_0600(arm0_jsonl)
+    _init_empty_file_0600(arm2_jsonl)
+
+    # Pick showcase scenario for Trial 1 vs Trial 2 side-by-side MP4
+    if "blocking_obstacle" in scenarios:
+        showcase_scenario: ScenarioName = "blocking_obstacle"
+    elif "slippery_grasp" in scenarios:
+        showcase_scenario = "slippery_grasp"
+    else:
+        showcase_scenario = scenarios[0]
+
+    trial1_mp4: Path | None = None
+    trial2_mp4: Path | None = None
+
+    all_arm0: list[EpisodeTrace] = []
+    all_arm2: list[EpisodeTrace] = []
+    per_scenario_metrics: dict[str, dict[str, dict[str, Any]]] = {}
+    any_error = False
+
+    for scenario in scenarios:
+        arm0_traces: list[EpisodeTrace] = []
+        arm2_traces: list[EpisodeTrace] = []
+
+        # Arm 0: Stateless nominal baseline (no memory, no diagnostician)
+        for seed in range(trials):
+            adapter0 = SimAdapter(
+                viewer=False,
+                scenario=scenario,
+                camera_height=240,
+                camera_width=320,
+            )
+            t0 = await run_episode(
+                adapter0,
+                planner,
+                seed=seed,
+                max_steps=max_steps,
+                jsonl_path=arm0_jsonl,
+                jsonl_root_dir=output_root,
+                send_image=args.send_image,
+                close_adapter=True,
+                scenario=scenario,
+                memory_store=None,
+                retriever=None,
+                diagnostician=None,
+            )
+            arm0_traces.append(t0)
+            all_arm0.append(t0)
+            if t0.error is not None:
+                any_error = True
+
+        # Arm 2: Fresh empty memory.db per scenario + 3-stage retriever + REFLECT diagnostician
+        db_candidate = _validate_child_output_path(output_root, f"memory_{scenario}.db")
+        safe_db = validate_db_path(db_candidate)
+        if safe_db.exists():
+            safe_db.unlink()
+
+        with EpisodicMemoryStore(safe_db) as store:
+            retriever = MemoryRetriever(store)
+            diagnostician = FailureDiagnostician()
+
+            for seed in range(trials):
+                mp4_path: Path | None = None
+                if scenario == showcase_scenario and seed == 0:
+                    mp4_path = _validate_child_output_path(
+                        output_root, f"{scenario}_trial1.mp4"
+                    )
+                    trial1_mp4 = mp4_path
+                elif scenario == showcase_scenario and seed == 1:
+                    mp4_path = _validate_child_output_path(
+                        output_root, f"{scenario}_trial2.mp4"
+                    )
+                    trial2_mp4 = mp4_path
+
+                adapter2 = SimAdapter(
+                    viewer=False,
+                    scenario=scenario,
+                    camera_height=240,
+                    camera_width=320,
+                )
+                t2 = await run_episode(
+                    adapter2,
+                    planner,
+                    seed=seed,
+                    max_steps=max_steps,
+                    record_mp4_path=mp4_path,
+                    record_root_dir=output_root,
+                    jsonl_path=arm2_jsonl,
+                    jsonl_root_dir=output_root,
+                    send_image=args.send_image,
+                    close_adapter=True,
+                    scenario=scenario,
+                    memory_store=store,
+                    retriever=retriever,
+                    diagnostician=diagnostician,
+                )
+                arm2_traces.append(t2)
+                all_arm2.append(t2)
+                if t2.error is not None:
+                    any_error = True
+
+        per_scenario_metrics[scenario] = {
+            "arm0": _compute_arm_metrics(arm0_traces),
+            "arm2": _compute_arm_metrics(arm2_traces),
+        }
+
+    overall_arm0 = _compute_arm_metrics(all_arm0)
+    overall_arm2 = _compute_arm_metrics(all_arm2)
+
+    sbs_mp4_path: Path | None = None
+    if trial1_mp4 is not None and trial1_mp4.exists():
+        right_src = trial2_mp4 if (trial2_mp4 is not None and trial2_mp4.exists()) else trial1_mp4
+        sbs_target = _validate_child_output_path(output_root, "comparison_side_by_side.mp4")
+        sbs_mp4_path = compose_side_by_side_mp4(
+            trial1_mp4,
+            right_src,
+            sbs_target,
+            left_label=f"{showcase_scenario} | Trial 1: Failure -> Recovery",
+            right_label=f"{showcase_scenario} | Trial 2: Memory First-Try",
+            root_dir=output_root,
+            fps=20,
+            max_frames=600,
+        )
+
+    summary_json_path = _validate_child_output_path(output_root, "phase2_summary.json")
+    summary_payload: dict[str, Any] = {
+        "mode": "phase2",
+        "provider": args.provider,
+        "trials_per_scenario": trials,
+        "max_steps": max_steps,
+        "scenarios": list(scenarios),
+        "showcase_scenario": showcase_scenario,
+        "per_scenario": per_scenario_metrics,
+        "overall": {"arm0": overall_arm0, "arm2": overall_arm2},
+        "arm0_jsonl": str(arm0_jsonl),
+        "arm2_jsonl": str(arm2_jsonl),
+        "side_by_side_mp4": str(sbs_mp4_path) if sbs_mp4_path is not None else None,
+    }
+    _write_json_file_0600(summary_json_path, summary_payload)
+
+    table = _format_phase2_table(
+        per_scenario_metrics,
+        overall_arm0,
+        overall_arm2,
+        sbs_mp4_path=sbs_mp4_path,
+        summary_json_path=summary_json_path,
+    )
+    return summary_payload, table, any_error
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.record_seed >= args.seeds or args.record_seed < -1:
-        print(
-            f"Error: --record-seed must be -1 (disabled) or in [0, {args.seeds - 1}], "
-            f"got {args.record_seed}.",
-            file=sys.stderr,
-        )
-        return 2
+    if args.mode == "phase1":
+        if args.record_seed >= args.seeds or args.record_seed < -1:
+            print(
+                f"Error: --record-seed must be -1 (disabled) or in [0, {args.seeds - 1}], "
+                f"got {args.record_seed}.",
+                file=sys.stderr,
+            )
+            return 2
 
     readiness_err = check_provider_readiness(args.provider)
     if readiness_err is not None:
@@ -338,6 +913,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         print(f"Error: invalid --output-dir: {exc}", file=sys.stderr)
         return 2
+
+    if args.mode == "phase2":
+        try:
+            scenarios = _parse_scenarios_arg(args.scenarios)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        try:
+            _, table, any_error = asyncio.run(
+                _run_phase2_benchmark(args, output_root, scenarios)
+            )
+        except ProviderError as exc:
+            print(f"Error: planner provider failed: {exc}", file=sys.stderr)
+            return 1
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        print(table)
+        return 1 if any_error else 0
 
     try:
         traces, jsonl_path, mp4_path = asyncio.run(_run_batch(args, output_root))
