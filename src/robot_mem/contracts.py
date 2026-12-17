@@ -23,6 +23,8 @@ from pydantic import (
 )
 
 _STRICT_MODEL_CONFIG = ConfigDict(extra="forbid", allow_inf_nan=False)
+_FROZEN_STRICT_MODEL_CONFIG = ConfigDict(extra="forbid", allow_inf_nan=False, frozen=True)
+MAX_NUDGE_DELTA_M = 0.25
 
 
 def _validate_finite_float(value: Any) -> float:
@@ -93,6 +95,79 @@ SkillStatus = Literal[
     "EXECUTION_FAILED",
     "TIMEOUT",
 ]
+
+ScenarioName = Literal[
+    "clean",
+    "blocking_obstacle",
+    "mid_reach_nudge",
+    "slippery_grasp",
+    "swapped_layout",
+]
+
+VERIFIER_SIGNALS: tuple[str, ...] = (
+    "ok",
+    "blocked_by_obstacle",
+    "gripper_closed_empty_after_lift",
+    "object_slipped_during_lift",
+    "target_shifted",
+    "placement_missed_bin",
+    "object_dropped",
+    "target_not_reached",
+    "collision_force_exceeded",
+    "safety_rejected",
+    "timeout",
+    "runtime_exception",
+)
+
+VerifierSignal = Literal[
+    "ok",
+    "blocked_by_obstacle",
+    "gripper_closed_empty_after_lift",
+    "object_slipped_during_lift",
+    "target_shifted",
+    "placement_missed_bin",
+    "object_dropped",
+    "target_not_reached",
+    "collision_force_exceeded",
+    "safety_rejected",
+    "timeout",
+    "runtime_exception",
+]
+
+
+class PerturbationConfig(BaseModel):
+    """Immutable configuration for deterministic Phase 2 simulation perturbations."""
+
+    model_config = _FROZEN_STRICT_MODEL_CONFIG
+
+    scenario: ScenarioName = "clean"
+    obstacle_offset_xy: tuple[FiniteFloat, FiniteFloat] = (0.0, 0.042)
+    nudge_dxyz: Vec3 = (0.07, 0.0, 0.0)
+    nudge_trigger_step: StrictInt = 8
+    slippery_friction: tuple[FiniteFloat, FiniteFloat, FiniteFloat] = (0.03, 0.001, 0.0001)
+    swapped_bin_pos: Vec3 = (0.0, -0.18, 0.804)
+
+    @model_validator(mode="after")
+    def _validate_perturbation_bounds(self) -> PerturbationConfig:
+        if self.nudge_trigger_step < 1:
+            raise ValueError(
+                f"nudge_trigger_step must be >= 1, got {self.nudge_trigger_step}"
+            )
+        nudge_mag = math.sqrt(sum(c * c for c in self.nudge_dxyz))
+        if nudge_mag > MAX_NUDGE_DELTA_M:
+            raise ValueError(
+                f"nudge_dxyz magnitude {nudge_mag:.4f} m exceeds MAX_NUDGE_DELTA_M="
+                f"{MAX_NUDGE_DELTA_M:.4f} m"
+            )
+        if self.scenario == "mid_reach_nudge" and nudge_mag < 1e-3:
+            raise ValueError(
+                "mid_reach_nudge requires a non-zero nudge_dxyz (magnitude >= 1e-3 m)"
+            )
+        if any(f <= 0.0 for f in self.slippery_friction):
+            raise ValueError(
+                f"slippery_friction entries must be strictly positive, got {self.slippery_friction}"
+            )
+        return self
 
 
 class ObjectState(BaseModel):
@@ -165,15 +240,25 @@ class SceneState(BaseModel):
                 )
 
         holding = self.robot.holding
-        if holding is not None:
+        in_gripper_names = [name for name, obj in self.objects.items() if obj.in_gripper]
+        if len(in_gripper_names) > 1:
+            raise ValueError(
+                f"At most one object may have in_gripper == True, got {in_gripper_names}"
+            )
+        if in_gripper_names:
+            if holding != in_gripper_names[0]:
+                raise ValueError(
+                    f"objects[{in_gripper_names[0]!r}].in_gripper == True requires "
+                    f"robot.holding == {in_gripper_names[0]!r}, got {holding!r}"
+                )
+        elif holding is not None:
             if holding not in self.objects:
                 raise ValueError(
                     f"robot.holding {holding!r} does not exist in SceneState.objects"
                 )
-            if not self.objects[holding].in_gripper:
-                raise ValueError(
-                    f"robot.holding {holding!r} requires objects[{holding!r}].in_gripper == True"
-                )
+            raise ValueError(
+                f"robot.holding {holding!r} requires objects[{holding!r}].in_gripper == True"
+            )
 
         if self.scene_id != "uninitialized":
             if self.goal.target_object not in self.objects:

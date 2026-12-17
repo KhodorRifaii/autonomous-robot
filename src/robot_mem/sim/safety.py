@@ -650,7 +650,8 @@ class SafetyGate:
             if push_norm >= 1e-6:
                 ux = call.dx / push_norm
                 uy = call.dy / push_norm
-                standoff = 0.065
+                half_along = abs(ux) * (obj.bbox_xyz[0] * 0.5) + abs(uy) * (obj.bbox_xyz[1] * 0.5)
+                standoff = max(0.065, half_along + 0.042)
                 points.append(("target", (ox - ux * standoff, oy - uy * standoff, oz)))
 
         for field_name, pt in points:

@@ -26,6 +26,7 @@ from robot_mem.contracts import (
 )
 from robot_mem.sim.env import BIN_CONTAINMENT_TOL_XY, TabletopPickPlaceEnv
 from robot_mem.sim.safety import DEFAULT_WORKSPACE_BOUNDS
+from robot_mem.sim.verifier import ExecutionMetrics
 
 # Canonical Panda top-down orientation (EE +Z pointing straight down -Z_world)
 _R_TOP_DOWN = np.diag([1.0, -1.0, -1.0]).astype(np.float64)
@@ -120,8 +121,8 @@ def _target_rotation(yaw_rad: float = 0.0, pitch_deg: float = 0.0) -> np.ndarray
 
 def _extract_yaw_rad(quat_xyzw: np.ndarray) -> float:
     """Extract Z-axis yaw (radians) from an XYZW quaternion, folded to [-pi/4, pi/4]."""
-    euler = Rotation.from_quat(quat_xyzw).as_euler("xyz", degrees=False)
-    yaw = float(euler[2])
+    rot_mat = Rotation.from_quat(quat_xyzw).as_matrix()
+    yaw = float(math.atan2(rot_mat[1, 0], rot_mat[0, 0]))
     # A symmetric square cube has 90-deg rotational symmetry; wrap to [-pi/4, pi/4]
     # so the Panda wrist never rotates excessively.
     half_turn = math.pi / 2.0
@@ -173,10 +174,11 @@ def _servo_to_pose(
     pos_tol: float = _POS_TOL,
     max_phase_steps: int = 80,
     abort_if: Callable[[], bool] | None = None,
+    on_step: Callable[[int], None] | None = None,
 ) -> tuple[bool, bool]:
     """Servo EE toward target pose. Returns ``(reached, aborted_by_predicate)``."""
     safe_target = np.clip(target_pos, ctx.ws_lo, ctx.ws_hi)
-    for _ in range(max_phase_steps):
+    for phase_tick in range(1, max_phase_steps + 1):
         if abort_if is not None and abort_if():
             return False, True
         action, dist = _compute_pose_action(
@@ -186,6 +188,8 @@ def _servo_to_pose(
             return True, False
         if not ctx.step(action):
             return False, False
+        if on_step is not None:
+            on_step(phase_tick)
     _, final_dist = _compute_pose_action(
         ctx.env, safe_target, target_rot, gripper_cmd, ctx.speed_scale, ctx.ws_lo, ctx.ws_hi
     )
@@ -275,6 +279,9 @@ def execute_grasp(
     call: GraspCall,
     step_fn: Callable[[np.ndarray, float], SafetyError | None],
     workspace_bounds: dict[str, list[float]] | None = None,
+    *,
+    metrics: ExecutionMetrics | None = None,
+    on_descent_step: Callable[[int], None] | None = None,
 ) -> SkillExecutionOutcome:
     """Hover over target, descend with offsets/pitch, close gripper, lift, and verify."""
     ws = workspace_bounds or DEFAULT_WORKSPACE_BOUNDS
@@ -311,6 +318,13 @@ def execute_grasp(
 
         # Refresh live target pose right before descent and verify workspace bounds
         live_pos, _ = env.get_object_pose(call.target)
+        if metrics is not None:
+            metrics.pre_descent_target_pos = (
+                float(live_pos[0]),
+                float(live_pos[1]),
+                float(live_pos[2]),
+            )
+
         live_grasp_z = min(max(table_z + 0.008, float(live_pos[2]) + float(call.z_offset)), z_max)
         live_target = np.array([live_pos[0], live_pos[1], live_grasp_z], dtype=np.float64)
         bad_axis = ctx.point_within_workspace(live_target)
@@ -336,10 +350,47 @@ def execute_grasp(
             dtype=np.float64,
         )
 
-        # Phase 2: descend to grasp pose with open gripper
-        reached_grasp, _ = _servo_to_pose(
-            ctx, grasp_pos, target_rot, -1.0, pos_tol=_DESCEND_POS_TOL, max_phase_steps=65
+        # Phase 2: descend to grasp pose with open gripper; halt cleanly on obstacle contact
+        def _hit_obstacle() -> bool:
+            return (
+                "obstacle" in env.scene_objects
+                and call.target != "obstacle"
+                and env.is_gripper_contacting("obstacle")
+            )
+
+        reached_grasp, hit_obstacle = _servo_to_pose(
+            ctx,
+            grasp_pos,
+            target_rot,
+            -1.0,
+            pos_tol=_DESCEND_POS_TOL,
+            max_phase_steps=65,
+            abort_if=_hit_obstacle,
+            on_step=on_descent_step,
         )
+
+        # Measure target shift occurring during descent (before fingers close)
+        post_desc_pos, _ = env.get_object_pose(call.target)
+        if metrics is not None:
+            metrics.post_descent_target_pos = (
+                float(post_desc_pos[0]),
+                float(post_desc_pos[1]),
+                float(post_desc_pos[2]),
+            )
+            metrics.target_displacement_m = float(
+                np.linalg.norm(post_desc_pos[:2] - live_pos[:2])
+            )
+
+        if hit_obstacle:
+            if metrics is not None:
+                metrics.obstacle_contact_during_skill = True
+            return SkillExecutionOutcome(
+                ok=False,
+                status="EXECUTION_FAILED",
+                verifier_signal="blocked_by_obstacle",
+                steps_taken=ctx.steps_taken,
+            )
+
         if not reached_grasp and ctx.remaining <= 0:
             return SkillExecutionOutcome(
                 ok=False,
@@ -356,6 +407,10 @@ def execute_grasp(
                 verifier_signal="timeout",
                 steps_taken=ctx.steps_taken,
             )
+
+        # Record pre-lift grasp engagement (detects real slip during Phase 4 lift)
+        if metrics is not None:
+            metrics.grasped_before_lift = env.is_object_grasped(call.target)
 
         # Phase 4: lift vertically while keeping gripper closed
         reached_lift, _ = _servo_to_pose(
@@ -401,6 +456,8 @@ def execute_place(
     held_object: str,
     step_fn: Callable[[np.ndarray, float], SafetyError | None],
     workspace_bounds: dict[str, list[float]] | None = None,
+    *,
+    metrics: ExecutionMetrics | None = None,
 ) -> SkillExecutionOutcome:
     """Transport held object over destination, descend, open gripper, and retreat."""
     ws = workspace_bounds or DEFAULT_WORKSPACE_BOUNDS
@@ -521,6 +578,9 @@ def execute_place(
     still_held = env.is_object_grasped(held_object)
     err_x = abs(float(final_pos[0]) - tx)
     err_y = abs(float(final_pos[1]) - ty)
+    if metrics is not None:
+        metrics.final_bin_xy_error = max(err_x, err_y)
+
     if not still_held and err_x <= BIN_CONTAINMENT_TOL_XY and err_y <= BIN_CONTAINMENT_TOL_XY:
         return SkillExecutionOutcome(
             ok=True,
@@ -547,6 +607,7 @@ def execute_push_aside(
     ctx = StepContext(env, step_fn, _BUDGET_PUSH, call.speed_scale, ws)
     z_min, z_max = ctx.workspace_bounds["z"]
     start_pos, _ = env.get_object_pose(call.target)
+    com_pos = env.get_object_com(call.target)
     table_z = float(env.table_offset[2])
 
     push_vec = np.array([float(call.dx), float(call.dy)], dtype=np.float64)
@@ -560,13 +621,18 @@ def execute_push_aside(
         )
 
     unit_dir = push_vec / push_dist
-    standoff = 0.065
-    push_z = min(max(table_z + 0.024, float(start_pos[2]), z_min), z_max)
+    bbox = env.object_bboxes[call.target]
+    half_along = abs(float(unit_dir[0])) * (bbox[0] * 0.5) + abs(float(unit_dir[1])) * (bbox[1] * 0.5)
+    standoff = max(0.065, half_along + 0.042)
+    # For tall bridge/arch obstacles (bbox_z > 0.06 m), push directly against the solid roof
+    # clear of low tabletop objects; for compact objects, push through the center of mass.
+    raw_push_z = float(start_pos[2]) + 0.38 * bbox[2] if bbox[2] > 0.06 else float(com_pos[2])
+    push_z = min(max(table_z + 0.024, raw_push_z, z_min), z_max)
     hover_z = max(push_z, min(push_z + 0.11, z_max))
     retreat_z = max(push_z, min(push_z + 0.12, z_max))
 
-    approach_xy = start_pos[:2] - unit_dir * standoff
-    end_xy = start_pos[:2] + push_vec
+    approach_xy = com_pos[:2] - unit_dir * standoff
+    end_xy = com_pos[:2] + push_vec
 
     hover_start = np.array([approach_xy[0], approach_xy[1], hover_z], dtype=np.float64)
     behind_pos = np.array([approach_xy[0], approach_xy[1], push_z], dtype=np.float64)
@@ -599,7 +665,7 @@ def execute_push_aside(
             )
 
         reached_end, _ = _servo_to_pose(
-            ctx, push_end, target_rot, 1.0, pos_tol=0.02, max_phase_steps=75
+            ctx, push_end, target_rot, 1.0, pos_tol=0.02, max_phase_steps=95
         )
         if not reached_end and ctx.remaining <= 0:
             return SkillExecutionOutcome(
@@ -643,13 +709,23 @@ def dispatch_skill(
     held_object: str | None,
     step_fn: Callable[[np.ndarray, float], SafetyError | None],
     workspace_bounds: dict[str, list[float]] | None = None,
+    *,
+    metrics: ExecutionMetrics | None = None,
+    on_descent_step: Callable[[int], None] | None = None,
 ) -> SkillExecutionOutcome:
     """Dispatch a SafetyGate-approved SkillCall to its System-1 controller."""
     ws = workspace_bounds or DEFAULT_WORKSPACE_BOUNDS
     if isinstance(call, MoveToCall):
         return execute_move_to(env, call, step_fn, ws)
     if isinstance(call, GraspCall):
-        return execute_grasp(env, call, step_fn, ws)
+        return execute_grasp(
+            env,
+            call,
+            step_fn,
+            ws,
+            metrics=metrics,
+            on_descent_step=on_descent_step,
+        )
     if isinstance(call, PlaceCall):
         if held_object is None:
             return SkillExecutionOutcome(
@@ -658,7 +734,7 @@ def dispatch_skill(
                 verifier_signal="object_dropped",
                 steps_taken=0,
             )
-        return execute_place(env, call, held_object, step_fn, ws)
+        return execute_place(env, call, held_object, step_fn, ws, metrics=metrics)
     if isinstance(call, PushAsideCall):
         return execute_push_aside(env, call, step_fn, ws)
     return SkillExecutionOutcome(

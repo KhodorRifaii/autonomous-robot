@@ -1,4 +1,4 @@
-"""SimAdapter implementing RobotEnvAdapter with mandatory SafetyGate enforcement."""
+"""SimAdapter implementing RobotEnvAdapter with SafetyGate, perturbations, and OutcomeVerifier."""
 
 from __future__ import annotations
 
@@ -9,17 +9,25 @@ import numpy as np
 
 from robot_mem.contracts import (
     GoalSpec,
+    GraspCall,
     ObjectState,
+    PerturbationConfig,
     RobotState,
     SafetyError,
+    ScenarioName,
     SceneState,
     SkillCall,
     SkillResult,
 )
-from robot_mem.sim.env import BIN_POSITION, TabletopPickPlaceEnv
+from robot_mem.sim.env import (
+    BIN_POSITION,
+    TabletopPickPlaceEnv,
+    resolve_perturbation_config,
+)
 from robot_mem.sim.recorder import RolloutRecorder
 from robot_mem.sim.safety import SafetyGate
 from robot_mem.sim.skills import dispatch_skill
+from robot_mem.sim.verifier import ExecutionMetrics, OutcomeVerifier
 
 _GOAL_INSTRUCTION = "Pick up red_cube and place it inside bin."
 
@@ -50,7 +58,7 @@ def _uninitialized_scene_state() -> SceneState:
 
 
 class SimAdapter:
-    """High-level safe adapter wrapping TabletopPickPlaceEnv + SafetyGate + Skills."""
+    """High-level safe adapter wrapping TabletopPickPlaceEnv + SafetyGate + Skills + Verifier."""
 
     def __init__(
         self,
@@ -62,9 +70,15 @@ class SimAdapter:
         camera_width: int = 320,
         enable_obstacle: bool = False,
         cube_friction: tuple[float, float, float] | None = None,
+        perturbation: PerturbationConfig | None = None,
+        scenario: ScenarioName | None = None,
         safety_gate: SafetyGate | None = None,
         recorder: RolloutRecorder | None = None,
+        verifier: OutcomeVerifier | None = None,
     ) -> None:
+        self._perturbation: PerturbationConfig = resolve_perturbation_config(
+            perturbation, scenario
+        )
         self._env = TabletopPickPlaceEnv(
             viewer=viewer,
             viewer_realtime=viewer_realtime,
@@ -73,9 +87,11 @@ class SimAdapter:
             camera_width=camera_width,
             enable_obstacle=enable_obstacle,
             cube_friction=cube_friction,
+            perturbation=self._perturbation,
             seed=0,
         )
         self.safety_gate = safety_gate or SafetyGate()
+        self.verifier = verifier or OutcomeVerifier()
         self._recorder: RolloutRecorder | None = recorder
         self._initialized = False
         self._closed = False
@@ -83,6 +99,18 @@ class SimAdapter:
         self._step = 0
         self._sim_steps = 0
         self._record_counter = 0
+        self._nudge_fired = False
+        self._active_metrics: ExecutionMetrics | None = None
+
+    @property
+    def scenario(self) -> ScenarioName:
+        """Read-only active scenario name."""
+        return self._perturbation.scenario
+
+    @property
+    def perturbation(self) -> PerturbationConfig:
+        """Read-only immutable PerturbationConfig snapshot."""
+        return self._perturbation
 
     def is_viewer_running(self) -> bool:
         """Return True while the interactive 3D viewer window remains open."""
@@ -113,10 +141,17 @@ class SimAdapter:
         self._step = 0
         self._sim_steps = 0
         self._record_counter = 0
+        self._nudge_fired = False
+        self._active_metrics = None
         self._initialized = True
         if self._recorder is not None:
             self._recorder.capture(self)
         return self.get_scene_state()
+
+    def _scene_id(self) -> str:
+        if self.scenario == "clean":
+            return f"tabletop_pick_place_seed_{self._seed}"
+        return f"tabletop_{self.scenario}_seed_{self._seed}"
 
     def get_scene_state(self) -> SceneState:
         """Extract 100% JSON-serializable geometric and contact truth from MuJoCo."""
@@ -132,6 +167,9 @@ class SimAdapter:
             in_gripper = self._env.is_object_grasped(name)
             if in_gripper and holding is None:
                 holding = name
+            else:
+                # Enforce single-object grip invariant if multiple objects touch pads simultaneously
+                in_gripper = False
             objects[name] = ObjectState(
                 name=name,
                 pos_xyz=(float(pos[0]), float(pos[1]), float(pos[2])),
@@ -171,7 +209,7 @@ class SimAdapter:
         )
 
         return SceneState(
-            scene_id=f"tabletop_pick_place_seed_{self._seed}",
+            scene_id=self._scene_id(),
             seed=self._seed,
             step=self._step,
             sim_steps=self._sim_steps,
@@ -180,6 +218,24 @@ class SimAdapter:
             goal=goal,
         )
 
+    def _compute_safe_mid_reach_nudge(self, target_name: str) -> tuple[float, float, float]:
+        """Compute workspace-safe nudge delta, flipping X/Y sign if target would exit AABB."""
+        cube_pos, _ = self._env.get_object_pose(target_name)
+        dx, dy, dz = self._perturbation.nudge_dxyz
+        bounds = self.safety_gate.workspace_bounds
+
+        x_lo, x_hi = bounds["x"]
+        y_lo, y_hi = bounds["y"]
+        z_lo, z_hi = bounds["z"]
+
+        if float(cube_pos[0]) + dx < x_lo + 0.02 or float(cube_pos[0]) + dx > x_hi - 0.02:
+            dx = -dx
+        if float(cube_pos[1]) + dy < y_lo + 0.02 or float(cube_pos[1]) + dy > y_hi - 0.02:
+            dy = -dy
+        if float(cube_pos[2]) + dz < z_lo + 0.005 or float(cube_pos[2]) + dz > z_hi - 0.02:
+            dz = 0.0
+        return (float(dx), float(dy), float(dz))
+
     def _step_checked(self, raw_action: np.ndarray, speed_scale: float) -> SafetyError | None:
         """Clamp OSC delta and workspace headroom via SafetyGate, step, record, check force."""
         clamped = self.safety_gate.clamp_action(raw_action, speed_scale)
@@ -187,6 +243,13 @@ class SimAdapter:
         clamped = self.safety_gate.clamp_action_to_workspace(clamped, ee_pos)
         self._env.step(clamped)
         self._sim_steps += 1
+
+        if (
+            self._active_metrics is not None
+            and "obstacle" in self._env.scene_objects
+            and self._env.is_gripper_contacting("obstacle")
+        ):
+            self._active_metrics.obstacle_contact_during_skill = True
 
         if self._recorder is not None:
             self._record_counter += 1
@@ -202,7 +265,7 @@ class SimAdapter:
         return None
 
     def execute_skill(self, call: SkillCall | dict[str, Any]) -> SkillResult:
-        """Validate ``call`` with SafetyGate and execute one bounded System-1 skill."""
+        """Validate ``call`` with SafetyGate, execute one System-1 skill, and classify outcome."""
         t0 = time.perf_counter()
 
         env_ready = self._initialized and not self._closed
@@ -252,6 +315,31 @@ class SimAdapter:
         parsed_call = decision.skill
         self._step += 1
 
+        metrics = ExecutionMetrics()
+        self._active_metrics = metrics
+
+        on_descent_step = None
+        if (
+            self.scenario == "mid_reach_nudge"
+            and not self._nudge_fired
+            and isinstance(parsed_call, GraspCall)
+        ):
+            target_name = parsed_call.target
+            trigger_tick = self._perturbation.nudge_trigger_step
+
+            def _mid_reach_hook(descent_tick: int) -> None:
+                if not self._nudge_fired and descent_tick == trigger_tick:
+                    dxyz = self._compute_safe_mid_reach_nudge(target_name)
+                    self._env.nudge_object(
+                        target_name,
+                        dxyz,
+                        workspace_bounds=self.safety_gate.workspace_bounds,
+                    )
+                    self._nudge_fired = True
+                    metrics.nudge_triggered_during_skill = True
+
+            on_descent_step = _mid_reach_hook
+
         try:
             outcome = dispatch_skill(
                 self._env,
@@ -259,10 +347,19 @@ class SimAdapter:
                 current_state.robot.holding,
                 self._step_checked,
                 self.safety_gate.copy_workspace_bounds(),
+                metrics=metrics,
+                on_descent_step=on_descent_step,
             )
             if self._recorder is not None:
                 self._recorder.capture(self)
             state_after = self.get_scene_state()
+            verdict = self.verifier.classify(
+                parsed_call,
+                current_state,
+                state_after,
+                outcome,
+                metrics=metrics,
+            )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             return SkillResult(
                 ok=outcome.ok,
@@ -270,7 +367,7 @@ class SimAdapter:
                 raw_call=decision.raw_call,
                 status=outcome.status,
                 safety_error=outcome.safety_error,
-                verifier_signal=outcome.verifier_signal,
+                verifier_signal=verdict.signal,
                 steps_taken=outcome.steps_taken,
                 duration_ms=elapsed_ms,
                 state_after=state_after,
@@ -295,6 +392,8 @@ class SimAdapter:
                 task_success=state_after.goal.success,
                 keyframe_path=None,
             )
+        finally:
+            self._active_metrics = None
 
     def nudge_object(
         self,
@@ -306,8 +405,8 @@ class SimAdapter:
         """Trusted experiment-harness perturbation API (not exposed to System-2 planner).
 
         Enforces movable-object checks, finite real displacement bounds
-        (``||dxyz|| <= max_delta_m``), and workspace AABB containment against
-        ``self.safety_gate.workspace_bounds``.
+        (``||dxyz|| <= max_delta_m <= MAX_NUDGE_DELTA_M``), and workspace AABB
+        containment against ``self.safety_gate.workspace_bounds``.
         """
         if self._closed or not self._initialized:
             raise RuntimeError("SimAdapter is not initialized; call reset() first")
