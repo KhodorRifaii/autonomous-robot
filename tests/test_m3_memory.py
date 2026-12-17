@@ -178,10 +178,43 @@ def test_three_stage_retriever_utility_decay_and_prompt_budget(tmp_path: Path) -
     sg = _sample_scene_graph(with_obstacle=False)
 
     with EpisodicMemoryStore(db_path) as store:
-        # Unverified row must never be returned
-        store.upsert_episode(
-            _make_record(episode_id="unverified_1", verified_success=False, success_rate=1.0)
-        )
+        # Verified-only store invariant: upsert_episode rejects verified_success=False
+        unverified_rec = _make_record(episode_id="unverified_1", verified_success=False, success_rate=1.0)
+        with pytest.raises(ValueError, match="unverified"):
+            store.upsert_episode(unverified_rec)
+
+        # Even if a pre-existing DB contains an unverified row, Stage-1 SQL still filters it out
+        with store._conn:
+            store._conn.execute(
+                """
+                INSERT INTO episodes (
+                    episode_id, scenario, task_name, instruction, object_tags_json,
+                    failed_skill_name, failed_skill_args_json, verifier_signal,
+                    failure_stage, root_cause, recovery_patch_json, verified_success,
+                    uses, success_rate_on_reuse, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, 1.0, ?, ?)
+                """,
+                (
+                    unverified_rec.episode_id,
+                    unverified_rec.scenario,
+                    unverified_rec.task_name,
+                    unverified_rec.instruction,
+                    json.dumps(unverified_rec.object_tags),
+                    unverified_rec.failed_skill_name,
+                    json.dumps(unverified_rec.failed_skill_args),
+                    unverified_rec.verifier_signal,
+                    unverified_rec.failure_stage,
+                    unverified_rec.root_cause,
+                    unverified_rec.recovery_patch.model_dump_json(),
+                    unverified_rec.created_at,
+                    unverified_rec.updated_at,
+                ),
+            )
+            store._conn.execute(
+                "INSERT INTO episode_vecs (episode_id, embedding) VALUES (?, ?)",
+                (unverified_rec.episode_id, store.embedder.embed("slippery_grasp").tobytes()),
+            )
+
         store.upsert_episode(
             _make_record(
                 episode_id="slip_good",
@@ -260,6 +293,16 @@ def test_three_stage_retriever_utility_decay_and_prompt_budget(tmp_path: Path) -
     assert estimate_tokens(formatted) <= 400
     parsed = json.loads(formatted)
     assert isinstance(parsed, list) and len(parsed) >= 1
+
+    # Raw dict retrieved_patches path in build_user_payload enforces the same cap
+    from robot_mem.planner import build_user_payload
+
+    raw_oversized = [{"patch_id": f"r{i}", "cause": "X" * 900} for i in range(4)]
+    user_json = json.loads(build_user_payload(sg, [], retrieved_patches=raw_oversized))
+    if "retrieved_patches" in user_json:
+        rendered_raw = json.dumps(user_json["retrieved_patches"], separators=(",", ":"))
+        assert len(rendered_raw) <= 1400
+        assert estimate_tokens(rendered_raw) <= 400
 
 
 def test_clamp_recovery_patch_diagnostician_and_verified_only_consolidation(tmp_path: Path) -> None:

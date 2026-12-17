@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from robot_mem.contracts import SafetyError, SkillResult
-from robot_mem.memory.retriever import format_patches_for_prompt
+from robot_mem.memory.retriever import estimate_tokens, format_patches_for_prompt
 from robot_mem.memory.schema import RetrievedPatch
 from robot_mem.sim.safety import (
     DEFAULT_WORKSPACE_BOUNDS,
@@ -107,13 +107,20 @@ def build_user_payload(
     if parse_feedback:
         payload["correction_feedback"] = parse_feedback
     if retrieved_patches:
-        first = retrieved_patches[0]
-        if isinstance(first, RetrievedPatch):
-            typed_patches = [p for p in retrieved_patches if isinstance(p, RetrievedPatch)]
+        typed_patches = [p for p in retrieved_patches if isinstance(p, RetrievedPatch)]
+        if len(typed_patches) == len(retrieved_patches):
             formatted = format_patches_for_prompt(typed_patches, max_tokens=max_patch_tokens)
             parsed_patches = json.loads(formatted)
             if parsed_patches:
                 payload["retrieved_patches"] = parsed_patches
         else:
-            payload["retrieved_patches"] = list(retrieved_patches)
+            # Enforce the exact same token & <=1400 char cap on raw dict patch lists too.
+            raw_items = [dict(p) for p in retrieved_patches if isinstance(p, dict)]
+            max_chars = min(1400, max(2, max_patch_tokens * 3 + 200))
+            while raw_items:
+                rendered = json.dumps(raw_items, separators=(",", ":"), allow_nan=False)
+                if len(rendered) <= max_chars and estimate_tokens(rendered) <= max_patch_tokens:
+                    payload["retrieved_patches"] = raw_items
+                    break
+                raw_items.pop()
     return json.dumps(payload, separators=(",", ":"), allow_nan=False)

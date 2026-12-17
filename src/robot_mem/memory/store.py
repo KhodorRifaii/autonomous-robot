@@ -184,8 +184,17 @@ class EpisodicMemoryStore:
         *,
         spatial_relations: Sequence[str] = (),
     ) -> str:
-        """Persist or update one episode row + its ``episode_vecs`` vector atomically."""
+        """Persist or update one verified episode row + its ``episode_vecs`` vector atomically.
+
+        Enforces the verified-only consolidation invariant: raises ``ValueError`` if
+        ``record.verified_success`` is ``False``.
+        """
         conn = self._require_open()
+        if not record.verified_success:
+            raise ValueError(
+                f"Refusing to persist unverified episode {record.episode_id!r} into memory.db; "
+                "only verified_success=True episodes may be consolidated."
+            )
         safe_patch = clamp_recovery_patch(record.recovery_patch)
         safe_record = record.model_copy(update={"recovery_patch": safe_patch})
 
