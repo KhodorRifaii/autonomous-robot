@@ -74,6 +74,9 @@ def test_scenario_blocking_obstacle_five_seeds() -> None:
             assert s0.scene_id == f"tabletop_blocking_obstacle_seed_{seed}"
             assert "obstacle" in s0.objects
             assert s0.objects["obstacle"].movable is True
+            obs_pos = np.array(s0.objects["obstacle"].pos_xyz[:2], dtype=np.float64)
+            obs_com = sim._env.get_object_com("obstacle")[:2]
+            assert np.linalg.norm(obs_pos - obs_com) < 1e-4
 
             r_naive = sim.execute_skill(
                 GraspCall(target="red_cube", approach="top_down", z_offset=0.0, speed_scale=0.5)
@@ -223,6 +226,20 @@ def test_outcome_verifier_priority_and_signals() -> None:
             metrics=ExecutionMetrics(obstacle_contact_during_skill=True),
         ).signal
         == "collision_force_exceeded"
+    )
+    assert (
+        verifier.classify(
+            grasp,
+            state,
+            state,
+            _FakeOutcome(
+                False,
+                "EXECUTION_FAILED",
+                "target_not_reached",
+                safety_error=SafetyError(code="OUT_OF_WORKSPACE", message="drifted out"),
+            ),
+        ).signal
+        == "safety_rejected"
     )
     assert (
         verifier.classify(
@@ -379,6 +396,16 @@ def test_phase1_followups_nudge_cap_overflow_and_converse_in_gripper() -> None:
 def test_recorder_atomic_write_and_symlink_hardlink_protection(tmp_path: Path) -> None:
     out_dir = tmp_path / "run"
     out_dir.mkdir()
+
+    # 0. Bare /tmp and /private/tmp rejected as root_dir or direct parent (mirrors cli.py)
+    with pytest.raises(ValueError):
+        RolloutRecorder("/tmp/out.mp4")
+    with pytest.raises(ValueError):
+        RolloutRecorder("/private/tmp/out.mp4")
+    with pytest.raises(ValueError):
+        RolloutRecorder("out.mp4", root_dir="/tmp")
+    with pytest.raises(ValueError):
+        RolloutRecorder("out.mp4", root_dir="/private/tmp")
 
     # 1. Symlinked parent directory rejected
     real_dir = tmp_path / "real_dir"

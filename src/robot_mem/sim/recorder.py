@@ -24,6 +24,7 @@ from robot_mem.contracts import RobotEnvAdapter
 _MACOS_ALLOWED_SYSTEM_SYMLINKS: frozenset[Path] = frozenset(
     {Path("/tmp"), Path("/var"), Path("/etc")}
 )
+_BARE_TMP_DIRS: frozenset[Path] = frozenset({Path("/tmp"), Path("/private/tmp")})
 
 
 def _validate_positive_int(name: str, value: Any) -> int:
@@ -94,6 +95,10 @@ def _validate_output_path(output_path: str | Path, root_dir: str | Path | None) 
             raise ValueError("root_dir must not contain parent-directory traversal ('..')")
         _check_parent_chain_no_unsafe_symlinks(root_path)
         resolved_root = root_path.resolve()
+        if resolved_root in _BARE_TMP_DIRS:
+            raise ValueError(
+                "Refusing bare /tmp as root_dir; specify a dedicated subdirectory such as /tmp/robot_run"
+            )
         candidate_unres = path if path.is_absolute() else (resolved_root / path)
         _check_parent_chain_no_unsafe_symlinks(candidate_unres.parent)
         _check_target_not_symlink_or_hardlink(candidate_unres)
@@ -106,11 +111,19 @@ def _validate_output_path(output_path: str | Path, root_dir: str | Path | None) 
             ) from exc
         if candidate == resolved_root:
             raise ValueError("output_path must point to a file inside root_dir")
+        if candidate.parent in _BARE_TMP_DIRS:
+            raise ValueError(
+                "Refusing bare /tmp as output directory; specify a dedicated subdirectory"
+            )
         _check_target_not_symlink_or_hardlink(candidate)
         return candidate
 
     abs_unres = path if path.is_absolute() else (Path.cwd() / path)
     _check_parent_chain_no_unsafe_symlinks(abs_unres.parent)
+    if abs_unres.parent.resolve() in _BARE_TMP_DIRS:
+        raise ValueError(
+            "Refusing bare /tmp as output directory; specify a dedicated subdirectory"
+        )
     _check_target_not_symlink_or_hardlink(abs_unres)
     return abs_unres
 

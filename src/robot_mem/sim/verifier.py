@@ -77,6 +77,12 @@ class OutcomeVerifier:
                 reason="End-effector force exceeded SafetyGate limit.",
             )
 
+        if raw_outcome.safety_error is not None:
+            return VerifierDecision(
+                signal="safety_rejected",
+                reason=f"Aborted by SafetyGate ({raw_outcome.safety_error.code}).",
+            )
+
         if raw_outcome.verifier_signal == "runtime_exception":
             return VerifierDecision(
                 signal="runtime_exception",

@@ -321,25 +321,25 @@ class TabletopPickPlaceEnv(ManipulationEnv):
 
         self.obstacle: Any | None = None
         if self.scenario == "blocking_obstacle":
-            # Stable movable bridge/arch: body origin at +Y leg (cube_pos + obstacle_offset_xy),
-            # second leg at -2*oy, and flat top roof spanning directly over red_cube.
+            # Symmetric movable bridge/arch centered at local (0, 0): legs at +/-oy straddle
+            # red_cube cleanly, flat roof at y=0 overhangs red_cube so pos_xyz == COM in XY.
             obs_hx, _, obs_hz = BLOCKING_OBSTACLE_HALF_EXTENTS
-            oy = float(self.perturbation.obstacle_offset_xy[1])
-            if abs(oy) < 0.036:
+            oy = abs(float(self.perturbation.obstacle_offset_xy[1]))
+            if oy < 0.036:
                 oy = 0.042
             leg_hy = 0.012
             roof_hz = 0.010
             leg_hz = obs_hz - roof_hz
-            roof_hy = abs(oy) + leg_hy
+            roof_hy = oy + leg_hy
             fric = list(BLOCKING_OBSTACLE_FRICTION)
             self.obstacle = CompositeObject(
                 name="obstacle",
                 total_size=[2.0 * obs_hx, 2.0 * roof_hy, 2.0 * obs_hz],
                 geom_types=["box", "box", "box"],
                 geom_locations=[
-                    [0.0, 0.0, -roof_hz],
-                    [0.0, -2.0 * oy, -roof_hz],
-                    [0.0, -oy, obs_hz - roof_hz],
+                    [0.0, oy, -roof_hz],
+                    [0.0, -oy, -roof_hz],
+                    [0.0, 0.0, obs_hz - roof_hz],
                 ],
                 geom_sizes=[
                     [obs_hx, leg_hy, leg_hz],
@@ -453,8 +453,8 @@ class TabletopPickPlaceEnv(ManipulationEnv):
                 continue
 
     def _compute_blocking_obstacle_pos(self, cube_pos: np.ndarray) -> np.ndarray:
-        """Compute deterministic tabletop pose for blocking obstacle inside workspace."""
-        ox, oy = self.perturbation.obstacle_offset_xy
+        """Compute deterministic tabletop pose for symmetric blocking arch inside workspace."""
+        ox, _ = self.perturbation.obstacle_offset_xy
         x_lo, x_hi = DEFAULT_NUDGE_WORKSPACE["x"]
         y_lo, y_hi = DEFAULT_NUDGE_WORKSPACE["y"]
         margin_x = BLOCKING_OBSTACLE_HALF_EXTENTS[0] + 0.01
@@ -465,10 +465,7 @@ class TabletopPickPlaceEnv(ManipulationEnv):
             cand_x = float(cube_pos[0]) - float(ox)
         cand_x = float(np.clip(cand_x, x_lo + margin_x, x_hi - margin_x))
 
-        cand_y = float(cube_pos[1]) + float(oy)
-        if cand_y < y_lo + margin_y or cand_y > y_hi - margin_y:
-            cand_y = float(cube_pos[1]) - float(oy)
-        cand_y = float(np.clip(cand_y, y_lo + margin_y, y_hi - margin_y))
+        cand_y = float(np.clip(float(cube_pos[1]), y_lo + margin_y, y_hi - margin_y))
 
         obs_z = float(self.table_offset[2]) + BLOCKING_OBSTACLE_HALF_EXTENTS[2] + 0.001
         return np.array([cand_x, cand_y, obs_z], dtype=np.float64)
