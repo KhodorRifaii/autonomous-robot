@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import stat
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -16,12 +17,23 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from robot_mem.contracts import (
+    VERIFIER_SIGNALS,
     RobotEnvAdapter,
     SafetyError,
+    ScenarioName,
     SceneState,
     SkillCall,
     SkillResult,
+    VerifierSignal,
 )
+from robot_mem.memory.recovery import (
+    FailureDiagnostician,
+    PendingConsolidation,
+    consolidate_pending_patches,
+)
+from robot_mem.memory.retriever import MemoryRetriever, extract_spatial_relations
+from robot_mem.memory.schema import RetrievedPatch
+from robot_mem.memory.store import EpisodicMemoryStore
 from robot_mem.planner.prompts import build_system_prompt, build_user_payload
 from robot_mem.planner.providers import PlannerProvider, ProviderError
 from robot_mem.planner.scene_graph import build_scene_graph
@@ -139,12 +151,18 @@ class EpisodeTrace(BaseModel):
 
     seed: int
     scene_id: str
+    scenario: str = "clean"
     task_success: bool
+    first_try_success: bool = False
+    had_failure: bool = False
+    recovered_after_failure: bool = False
     steps_executed: int
     safety_violations: int
     total_planner_latency_ms: float
     avg_planner_latency_ms: float
     providers_used: list[str]
+    reused_patch_ids: list[str] = Field(default_factory=list)
+    consolidated_patch_ids: list[str] = Field(default_factory=list)
     mp4_path: str | None = None
     jsonl_path: str | None = None
     error: str | None = None
@@ -181,6 +199,8 @@ class System2Planner:
         history: list[SkillResult],
         last_error: SafetyError | None = None,
         image_rgb: np.ndarray | None = None,
+        *,
+        retrieved_patches: Sequence[RetrievedPatch] | Sequence[dict[str, Any]] | None = None,
     ) -> tuple[SkillCall, dict[str, Any]]:
         """Generate and validate the next ``SkillCall`` for ``state``.
 
@@ -210,6 +230,7 @@ class System2Planner:
                 last_error=last_error,
                 parse_feedback=parse_feedback,
                 max_history=self.max_history,
+                retrieved_patches=retrieved_patches,
             )
             try:
                 raw_text, meta = await self.provider.generate_json(
@@ -347,17 +368,35 @@ async def run_episode(
     jsonl_root_dir: Path | None = None,
     send_image: bool = False,
     close_adapter: bool = True,
+    scenario: ScenarioName | None = None,
+    memory_store: EpisodicMemoryStore | None = None,
+    retriever: MemoryRetriever | None = None,
+    diagnostician: FailureDiagnostician | None = None,
 ) -> EpisodeTrace:
     """Run one bounded System-2 -> SafetyGate -> System-1 episode cleanly.
 
     Stops immediately on ``state.goal.success`` (``task_success=True``), appends
     every step to ``jsonl_path`` when given, and guarantees recorder detach/close
     and ``adapter.close()`` inside ``finally``.
+
+    When Phase 2 memory components (``memory_store``, ``retriever``, ``diagnostician``)
+    are supplied, proactively retrieves verified patches before Step 0, diagnoses
+    mid-episode failures with clamped patches, consolidates verified patches ONLY
+    on ``task_success=True``, and updates reuse utility/decay on retrieved patches.
     """
     if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 1:
         raise ValueError("max_steps must be an integer >= 1")
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise ValueError("seed must be an integer")
+
+    effective_scenario: ScenarioName = (
+        scenario
+        if scenario is not None
+        else getattr(adapter, "scenario", "clean")
+    )
+    active_retriever = retriever or (
+        MemoryRetriever(memory_store) if memory_store is not None else None
+    )
 
     recorder: RolloutRecorder | None = None
     recorder_attached = False
@@ -371,6 +410,13 @@ async def run_episode(
     episode_error: str | None = None
     scene_id = f"seed_{seed}"
     task_success = False
+    had_failure = False
+
+    active_patches: list[RetrievedPatch] = []
+    reused_patch_ids: list[str] = []
+    failed_reused_ids: set[str] = set()
+    pending_consolidations: list[PendingConsolidation] = []
+    consolidated_patch_ids: list[str] = []
 
     try:
         if record_mp4_path is not None:
@@ -388,6 +434,20 @@ async def run_episode(
         scene_id = state.scene_id
         task_success = bool(state.goal.success)
 
+        # Proactive Step-0 memory retrieval for Trial 2+ first-try recovery
+        if active_retriever is not None and not task_success:
+            initial_sg = build_scene_graph(state)
+            proactive = active_retriever.retrieve(
+                initial_sg,
+                scenario=effective_scenario,
+                top_k=3,
+            )
+            if proactive:
+                active_patches = list(proactive)
+                for p in proactive:
+                    if p.episode_id not in reused_patch_ids:
+                        reused_patch_ids.append(p.episode_id)
+
         for step_idx in range(max_steps):
             if state.goal.success:
                 task_success = True
@@ -404,6 +464,7 @@ async def run_episode(
                     history,
                     last_error=last_error,
                     image_rgb=image_rgb,
+                    retrieved_patches=active_patches if active_patches else None,
                 )
             except asyncio.CancelledError:
                 raise
@@ -440,6 +501,9 @@ async def run_episode(
             if result.status == "REJECTED_BY_SAFETY" or result.safety_error is not None:
                 safety_violations += 1
 
+            if not result.ok:
+                had_failure = True
+
             if result.status in _FAILED_STATUSES:
                 last_error = result.safety_error
             else:
@@ -464,6 +528,90 @@ async def run_episode(
             task_success = bool(state.goal.success or result.task_success)
             if task_success:
                 break
+
+            # Reactive failure attribution & recovery patch lookup/diagnosis
+            if not result.ok:
+                # If a proactively reused patch just failed, penalize it immediately
+                if active_patches and memory_store is not None:
+                    top_used = active_patches[0]
+                    if (
+                        top_used.episode_id in reused_patch_ids
+                        and top_used.episode_id not in failed_reused_ids
+                    ):
+                        memory_store.record_reuse_outcome(top_used.episode_id, succeeded=False)
+                        failed_reused_ids.add(top_used.episode_id)
+
+                sig_raw = result.verifier_signal
+                sig: VerifierSignal = (
+                    sig_raw if sig_raw in VERIFIER_SIGNALS else "runtime_exception"  # type: ignore[assignment]
+                )
+                post_sg = build_scene_graph(state)
+                recovered_patches: list[RetrievedPatch] = []
+                if active_retriever is not None:
+                    candidates = active_retriever.retrieve(
+                        post_sg,
+                        scenario=effective_scenario,
+                        skill_name=skill_call.skill,
+                        verifier_signal=sig,
+                        top_k=3,
+                    )
+                    recovered_patches = [
+                        c for c in candidates if c.episode_id not in failed_reused_ids
+                    ]
+
+                if recovered_patches:
+                    active_patches = recovered_patches
+                    for p in recovered_patches:
+                        if p.episode_id not in reused_patch_ids:
+                            reused_patch_ids.append(p.episode_id)
+                elif diagnostician is not None:
+                    diagnosis = diagnostician.diagnose(
+                        post_sg,
+                        scenario=effective_scenario,
+                        failed_skill=skill_call,
+                        verifier_signal=sig,
+                        safety_error=result.safety_error,
+                    )
+                    if diagnosis is not None:
+                        pending_consolidations.append(
+                            PendingConsolidation(
+                                scenario=effective_scenario,
+                                task_name=f"{effective_scenario}_pick_place",
+                                instruction=state.goal.instruction,
+                                object_tags=sorted(post_sg.get("objects", {}).keys()),
+                                spatial_relations=extract_spatial_relations(post_sg),
+                                failed_skill_name=skill_call.skill,
+                                failed_skill_args=skill_call.model_dump(),
+                                diagnosis=diagnosis,
+                            )
+                        )
+                        active_patches = [
+                            RetrievedPatch(
+                                episode_id=diagnosis.candidate_patch.patch_id,
+                                scenario=effective_scenario,
+                                verifier_signal=diagnosis.verifier_signal,
+                                failed_skill_name=skill_call.skill,
+                                root_cause=diagnosis.root_cause,
+                                recovery_patch=diagnosis.candidate_patch,
+                                uses=1,
+                                success_rate_on_reuse=1.0,
+                                vec_sim=1.0,
+                                object_overlap=1.0,
+                                score=1.0,
+                            )
+                        ]
+
+        # Post-episode verified-only consolidation & reuse utility updates
+        if memory_store is not None:
+            for reused_id in reused_patch_ids:
+                if reused_id in failed_reused_ids:
+                    continue
+                memory_store.record_reuse_outcome(reused_id, succeeded=task_success)
+            consolidated_patch_ids = consolidate_pending_patches(
+                memory_store,
+                pending_consolidations,
+                task_success=task_success,
+            )
     finally:
         if recorder_attached and hasattr(adapter, "attach_recorder"):
             try:
@@ -485,12 +633,18 @@ async def run_episode(
     return EpisodeTrace(
         seed=seed,
         scene_id=scene_id,
+        scenario=effective_scenario,
         task_success=task_success,
+        first_try_success=bool(task_success and not had_failure),
+        had_failure=had_failure,
+        recovered_after_failure=bool(had_failure and task_success),
         steps_executed=len(history),
         safety_violations=safety_violations,
         total_planner_latency_ms=round(total_latency_ms, 2),
         avg_planner_latency_ms=round(avg_latency, 2),
         providers_used=providers_used,
+        reused_patch_ids=reused_patch_ids,
+        consolidated_patch_ids=consolidated_patch_ids,
         mp4_path=str(recorder.output_path) if recorder is not None else None,
         jsonl_path=str(jsonl_path.resolve()) if jsonl_path is not None else None,
         error=episode_error,

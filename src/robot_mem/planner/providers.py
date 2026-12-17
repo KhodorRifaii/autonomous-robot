@@ -783,12 +783,122 @@ class MlxVlmProvider:
 
 
 class MockPlannerProvider:
-    """Zero-cost deterministic offline provider over Scene Graph JSON."""
+    """Zero-cost deterministic offline provider over Scene Graph JSON.
+
+    When ``naive_baseline=False`` (Phase 1 default), uses basic scene-graph heuristics.
+    When ``naive_baseline=True`` (Phase 2 fair Arm 0 / Arm 2 base planner), emits purely
+    nominal ``grasp(z_offset=0.0, speed_scale=0.5)`` -> ``place(release_height=0.04, speed_scale=0.5)``
+    with zero hand-coded perturbation logic, applying advisory ``retrieved_patches`` only
+    when injected by ``System2Planner`` (Arm 2).
+    """
 
     name = "mock"
 
-    def __init__(self, *, model: str = "deterministic-scene-graph-v1") -> None:
+    def __init__(
+        self,
+        *,
+        model: str = "deterministic-scene-graph-v1",
+        naive_baseline: bool = False,
+    ) -> None:
         self.model = model
+        self.naive_baseline = bool(naive_baseline)
+
+    @staticmethod
+    def _prefix_already_succeeded(
+        step: dict[str, Any], recent_history: Sequence[dict[str, Any]]
+    ) -> bool:
+        want_skill = step.get("skill")
+        want_target = step.get("target")
+        for entry in recent_history:
+            if not isinstance(entry, dict) or not entry.get("ok"):
+                continue
+            sk = entry.get("skill")
+            if isinstance(sk, dict) and sk.get("skill") == want_skill and sk.get("target") == want_target:
+                return True
+        return False
+
+    def _plan_naive_with_optional_patches(
+        self,
+        *,
+        goal: dict[str, Any],
+        objects: dict[str, Any],
+        robot: dict[str, Any],
+        recent_history: Sequence[dict[str, Any]],
+        retrieved_patches: Sequence[dict[str, Any]],
+    ) -> dict[str, Any]:
+        target = goal.get("target_object", "red_cube")
+        destination = goal.get("destination", "bin")
+        holding = robot.get("holding")
+
+        best = retrieved_patches[0] if retrieved_patches and isinstance(retrieved_patches[0], dict) else None
+        delta = best.get("delta", {}) if isinstance(best, dict) and isinstance(best.get("delta"), dict) else {}
+        prefix = best.get("prefix", []) if isinstance(best, dict) and isinstance(best.get("prefix"), list) else []
+        signal = best.get("signal", "") if isinstance(best, dict) else ""
+
+        if holding is not None:
+            release_height = float(delta.get("release_height", 0.04))
+            if "place_speed_scale" in delta:
+                place_speed = float(delta["place_speed_scale"])
+            elif "speed_scale" in delta and signal in (
+                "object_slipped_during_lift",
+                "object_dropped",
+                "placement_missed_bin",
+            ):
+                place_speed = min(0.35, float(delta["speed_scale"]))
+            else:
+                place_speed = 0.5
+            return {
+                "skill": "place",
+                "destination": destination,
+                "release_height": release_height,
+                "speed_scale": place_speed,
+            }
+
+        # Apply unexecuted symbolic prefix steps (e.g., push_aside movable obstacle) when advised
+        for step in prefix:
+            if not isinstance(step, dict):
+                continue
+            if self._prefix_already_succeeded(step, recent_history):
+                continue
+            step_skill = step.get("skill")
+            step_target = step.get("target")
+            if step_skill == "push_aside" and isinstance(step_target, str):
+                node = objects.get(step_target)
+                if isinstance(node, dict) and node.get("movable", False):
+                    dx = float(step.get("dx", 0.15))
+                    dy = float(step.get("dy", 0.0))
+                    pos = node.get("pos_xyz", [0.0, 0.0, 0.85])
+                    ox = float(pos[0])
+                    # Orient learned push magnitude toward workspace center (x=0) for full arm reach
+                    if abs(dx) > 1e-6:
+                        dx = abs(dx) if ox <= 0.0 else -abs(dx)
+                    return {
+                        "skill": "push_aside",
+                        "target": step_target,
+                        "dx": dx,
+                        "dy": dy,
+                        "speed_scale": float(step.get("speed_scale", 0.45)),
+                    }
+
+        target_node = objects.get(target, {})
+        if isinstance(target_node, dict) and target_node.get("movable", False):
+            z_offset = float(delta.get("z_offset", 0.0))
+            pitch_deg = float(delta.get("approach_pitch_deg", 0.0))
+            speed_scale = float(delta.get("speed_scale", 0.5))
+            return {
+                "skill": "grasp",
+                "target": target,
+                "approach": "angled" if pitch_deg > 0.0 else "top_down",
+                "z_offset": z_offset,
+                "approach_pitch_deg": pitch_deg,
+                "speed_scale": speed_scale,
+            }
+
+        return {
+            "skill": "move_to",
+            "target_xyz": [0.0, 0.0, 1.0],
+            "speed_scale": 0.5,
+        }
 
     async def generate_json(
         self,
@@ -817,53 +927,64 @@ class MockPlannerProvider:
         objects = sg.get("objects", {})
         robot = sg.get("robot", {})
 
-        target = goal.get("target_object", "red_cube")
-        destination = goal.get("destination", "bin")
-        holding = robot.get("holding")
-
-        if holding is not None:
-            call: dict[str, Any] = {
-                "skill": "place",
-                "destination": destination,
-                "release_height": 0.04,
-                "speed_scale": 0.5,
-            }
+        if self.naive_baseline:
+            recent_history = payload.get("recent_history", [])
+            retrieved_patches = payload.get("retrieved_patches", [])
+            call = self._plan_naive_with_optional_patches(
+                goal=goal if isinstance(goal, dict) else {},
+                objects=objects if isinstance(objects, dict) else {},
+                robot=robot if isinstance(robot, dict) else {},
+                recent_history=recent_history if isinstance(recent_history, list) else [],
+                retrieved_patches=retrieved_patches if isinstance(retrieved_patches, list) else [],
+            )
         else:
-            target_node = objects.get(target, {})
-            relations = target_node.get("relations", [])
-            blocker_to_push: str | None = None
-            for rel in relations:
-                if isinstance(rel, str) and rel.startswith("blocked_top_by(") and rel.endswith(")"):
-                    cand = rel[len("blocked_top_by(") : -1]
-                    cand_node = objects.get(cand)
-                    if isinstance(cand_node, dict) and cand_node.get("movable", False):
-                        blocker_to_push = cand
-                        break
+            target = goal.get("target_object", "red_cube")
+            destination = goal.get("destination", "bin")
+            holding = robot.get("holding")
 
-            if blocker_to_push is not None:
+            if holding is not None:
                 call = {
-                    "skill": "push_aside",
-                    "target": blocker_to_push,
-                    "dx": 0.10,
-                    "dy": 0.0,
-                    "speed_scale": 0.4,
-                }
-            elif isinstance(target_node, dict) and target_node.get("movable", False):
-                call = {
-                    "skill": "grasp",
-                    "target": target,
-                    "approach": "top_down",
-                    "z_offset": 0.0,
-                    "approach_pitch_deg": 0.0,
+                    "skill": "place",
+                    "destination": destination,
+                    "release_height": 0.04,
                     "speed_scale": 0.5,
                 }
             else:
-                # Safe fallback: move to workspace center above table without grasping immovable objects
-                call = {
-                    "skill": "move_to",
-                    "target_xyz": [0.0, 0.0, 1.0],
-                    "speed_scale": 0.5,
-                }
+                target_node = objects.get(target, {})
+                relations = target_node.get("relations", [])
+                blocker_to_push: str | None = None
+                for rel in relations:
+                    if isinstance(rel, str) and rel.startswith("blocked_top_by(") and rel.endswith(")"):
+                        cand = rel[len("blocked_top_by(") : -1]
+                        cand_node = objects.get(cand)
+                        if isinstance(cand_node, dict) and cand_node.get("movable", False):
+                            blocker_to_push = cand
+                            break
+
+                if blocker_to_push is not None:
+                    call = {
+                        "skill": "push_aside",
+                        "target": blocker_to_push,
+                        "dx": 0.10,
+                        "dy": 0.0,
+                        "speed_scale": 0.4,
+                    }
+                elif isinstance(target_node, dict) and target_node.get("movable", False):
+                    call = {
+                        "skill": "grasp",
+                        "target": target,
+                        "approach": "top_down",
+                        "z_offset": 0.0,
+                        "approach_pitch_deg": 0.0,
+                        "speed_scale": 0.5,
+                    }
+                else:
+                    # Safe fallback: move to workspace center above table without grasping immovable objects
+                    call = {
+                        "skill": "move_to",
+                        "target_xyz": [0.0, 0.0, 1.0],
+                        "speed_scale": 0.5,
+                    }
 
         raw_text = json.dumps(call, separators=(",", ":"), allow_nan=False)
         latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -965,10 +1086,14 @@ def _build_single_provider(
     timeout_s: float = 15.0,
     max_retries: int = 2,
     transport: httpx.AsyncBaseTransport | None = None,
+    naive_baseline: bool = False,
 ) -> PlannerProvider:
     name = provider_name.strip().lower()
     if name == "mock":
-        return MockPlannerProvider(model=model or "deterministic-scene-graph-v1")
+        return MockPlannerProvider(
+            model=model or "deterministic-scene-graph-v1",
+            naive_baseline=naive_baseline,
+        )
     if name == "gemini":
         return GeminiProvider(
             model=model,
@@ -999,6 +1124,7 @@ def create_provider(
     timeout_s: float = 15.0,
     max_retries: int = 2,
     transport: httpx.AsyncBaseTransport | None = None,
+    naive_baseline: bool = False,
 ) -> PlannerProvider:
     """Factory creating a configured PlannerProvider (with optional ordered fallback)."""
     primary = _build_single_provider(
@@ -1007,6 +1133,7 @@ def create_provider(
         timeout_s=timeout_s,
         max_retries=max_retries,
         transport=transport,
+        naive_baseline=naive_baseline,
     )
     if fallback_provider:
         secondary = _build_single_provider(
@@ -1015,6 +1142,7 @@ def create_provider(
             timeout_s=timeout_s,
             max_retries=max_retries,
             transport=transport,
+            naive_baseline=naive_baseline,
         )
         return FallbackProvider([primary, secondary])
     return primary
