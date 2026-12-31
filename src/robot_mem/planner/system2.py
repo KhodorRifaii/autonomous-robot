@@ -11,7 +11,10 @@ import re
 import stat
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from robot_mem.learning.residual_policy import ResidualPolicyAdapter
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -164,6 +167,7 @@ class EpisodeTrace(BaseModel):
     providers_used: list[str]
     reused_patch_ids: list[str] = Field(default_factory=list)
     consolidated_patch_ids: list[str] = Field(default_factory=list)
+    residual_policy_applied_steps: int = 0
     mp4_path: str | None = None
     jsonl_path: str | None = None
     error: str | None = None
@@ -373,6 +377,7 @@ async def run_episode(
     memory_store: EpisodicMemoryStore | None = None,
     retriever: MemoryRetriever | None = None,
     diagnostician: FailureDiagnostician | None = None,
+    residual_policy: ResidualPolicyAdapter | None = None,
 ) -> EpisodeTrace:
     """Run one bounded System-2 -> SafetyGate -> System-1 episode cleanly.
 
@@ -412,6 +417,8 @@ async def run_episode(
     scene_id = f"seed_{seed}"
     task_success = False
     had_failure = False
+    last_verifier_signal = "ok"
+    residual_policy_applied_steps = 0
 
     active_patches: list[RetrievedPatch] = []
     retrieved_patch_map: dict[str, RetrievedPatch] = {}
@@ -502,16 +509,54 @@ async def run_episode(
             if prov_tag not in providers_used:
                 providers_used.append(prov_tag)
 
+            base_call_dict = skill_call.model_dump()
+            if residual_policy is not None:
+                try:
+                    skill_call = residual_policy.refine_skill_call(
+                        skill_call,
+                        state,
+                        scene_graph=scene_graph,
+                        last_verifier_signal=last_verifier_signal,
+                        step_index=step_idx,
+                        max_steps=max_steps,
+                        safety_gate=getattr(adapter, "safety_gate", None),
+                    )
+                    residual_policy_applied_steps += 1
+                except ValueError as exc:
+                    logger.warning(
+                        "residual_policy_refinement_fallback step=%d reason=%s",
+                        step_idx,
+                        _sanitize_utf8_str(str(exc)),
+                    )
+
             result = adapter.execute_skill(skill_call)
             history.append(result)
+            last_verifier_signal = str(result.verifier_signal)
 
             call_dict = skill_call.model_dump()
             for pending_item in pending_consolidations:
-                pending_item.post_diagnosis_skills.append((call_dict, bool(result.ok)))
-                if result.ok and skill_applied_patch(call_dict, pending_item.diagnosis.candidate_patch):
+                cand_patch = pending_item.diagnosis.candidate_patch
+                matched_call = (
+                    call_dict
+                    if skill_applied_patch(call_dict, cand_patch)
+                    else (
+                        base_call_dict
+                        if residual_policy is not None
+                        and skill_applied_patch(base_call_dict, cand_patch)
+                        else call_dict
+                    )
+                )
+                pending_item.post_diagnosis_skills.append((matched_call, bool(result.ok)))
+                if result.ok and skill_applied_patch(matched_call, cand_patch):
                     pending_item.effect_verified = True
             for p in active_patches:
-                if p.episode_id in retrieved_patch_map and skill_applied_patch(call_dict, p.recovery_patch):
+                if p.episode_id in retrieved_patch_map and (
+                    skill_applied_patch(call_dict, p.recovery_patch)
+                    or (
+                        residual_policy is not None
+                        and skill_applied_patch(base_call_dict, p.recovery_patch)
+                    )
+                ):
                     applied_patch_ids.add(p.episode_id)
 
             if result.status == "REJECTED_BY_SAFETY" or result.safety_error is not None:
@@ -662,6 +707,7 @@ async def run_episode(
         providers_used=providers_used,
         reused_patch_ids=shown_patch_ids,
         consolidated_patch_ids=consolidated_patch_ids,
+        residual_policy_applied_steps=residual_policy_applied_steps,
         mp4_path=str(recorder.output_path) if recorder is not None else None,
         jsonl_path=str(jsonl_path.resolve()) if jsonl_path is not None else None,
         error=episode_error,

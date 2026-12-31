@@ -21,12 +21,6 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from robot_mem.contracts import ScenarioName
-from robot_mem.memory import (
-    EpisodicMemoryStore,
-    FailureDiagnostician,
-    MemoryRetriever,
-    validate_db_path,
-)
 from robot_mem.planner.providers import (
     SUPPORTED_PROVIDERS,
     ProviderError,
@@ -34,6 +28,12 @@ from robot_mem.planner.providers import (
     create_provider,
 )
 from robot_mem.planner.system2 import EpisodeTrace, System2Planner, run_episode
+from robot_mem.memory import (
+    EpisodicMemoryStore,
+    FailureDiagnostician,
+    MemoryRetriever,
+    validate_db_path,
+)
 
 _MACOS_ALLOWED_SYSTEM_SYMLINKS: frozenset[Path] = frozenset(
     {Path("/tmp"), Path("/var"), Path("/etc")}
@@ -489,13 +489,13 @@ def _parse_scenarios_arg(raw_scenarios: str | None) -> list[ScenarioName]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m robot_mem.cli",
-        description="Run headless Phase 1 or Phase 2 (Arm 0 / Arm 1 / Arm 2 ablation) pick-and-place episodes.",
+        description="Run headless Phase 1, Phase 2 (3-arm), or Phase 3 (4-arm + residual RL) pick-and-place episodes.",
     )
     parser.add_argument(
         "--mode",
-        choices=("phase1", "phase2"),
+        choices=("phase1", "phase2", "phase3"),
         default="phase1",
-        help="Execution mode: phase1 (default unperturbed seeds) or phase2 (3-arm Arm 0 / Arm 1 / Arm 2 benchmark).",
+        help="Execution mode: phase1 (unperturbed seeds), phase2 (3-arm benchmark), or phase3 (4-arm ablation + residual RL).",
     )
     parser.add_argument(
         "--provider",
@@ -572,6 +572,33 @@ def build_parser() -> argparse.ArgumentParser:
         type=_non_negative_int,
         default=2,
         help="Bounded transient retries per API request (default: 2).",
+    )
+    parser.add_argument(
+        "--train-timesteps",
+        type=_positive_int,
+        default=256,
+        help="Phase 3: SB3 residual RL training timesteps when --policy-path is omitted (default: 256).",
+    )
+    parser.add_argument(
+        "--rl-algo",
+        choices=("ppo", "sac"),
+        default="ppo",
+        help="Phase 3: SB3 residual RL algorithm (default: ppo).",
+    )
+    parser.add_argument(
+        "--policy-path",
+        default=None,
+        help="Phase 3: optional existing local residual policy bundle directory to load instead of training.",
+    )
+    parser.add_argument(
+        "--plot-dir",
+        default=None,
+        help="Phase 3: optional directory for ablation PNG plots (default: --output-dir).",
+    )
+    parser.add_argument(
+        "--rl-device",
+        default="cpu",
+        help="Phase 3: PyTorch device for residual RL training/inference (default: cpu).",
     )
     return parser
 
@@ -1063,6 +1090,61 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         print(table)
         return 1 if any_error else 0
+
+    if args.mode == "phase3":
+        from robot_mem.eval.ablation import (
+            PHASE3_DEFAULT_SCENARIOS,
+            format_phase3_table,
+            run_phase3_ablation,
+        )
+
+        try:
+            scenarios = (
+                _parse_scenarios_arg(args.scenarios)
+                if args.scenarios
+                else list(PHASE3_DEFAULT_SCENARIOS)
+            )
+            plot_root = (
+                prepare_output_dir(args.plot_dir)
+                if args.plot_dir is not None
+                else output_root
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+        max_steps = args.max_steps if args.max_steps is not None else 8
+        try:
+            summary = asyncio.run(
+                run_phase3_ablation(
+                    output_dir=output_root,
+                    scenarios=scenarios,
+                    trials=int(args.trials),
+                    max_steps=max_steps,
+                    provider_name=args.provider,
+                    model=args.model,
+                    fallback_provider=args.fallback_provider,
+                    fallback_model=args.fallback_model,
+                    timeout_s=args.timeout,
+                    max_retries=args.max_retries,
+                    send_image=args.send_image,
+                    policy_path=args.policy_path,
+                    rl_algorithm=args.rl_algo,
+                    train_timesteps=int(args.train_timesteps),
+                    rl_device=args.rl_device,
+                    plot_dir=plot_root,
+                    allow_seed_overlap=False,
+                    generate_plots=True,
+                )
+            )
+        except ProviderError as exc:
+            print(f"Error: planner provider failed: {exc}", file=sys.stderr)
+            return 1
+        except (ValueError, FileNotFoundError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        print(format_phase3_table(summary))
+        return 1 if summary.get("any_error") else 0
 
     try:
         traces, jsonl_path, mp4_path = asyncio.run(_run_batch(args, output_root))
