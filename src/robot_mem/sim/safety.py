@@ -18,6 +18,8 @@ import numpy as np
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from robot_mem.contracts import (
+    ALLOWED_DESTINATIONS,
+    ALLOWED_TARGET_OBJECTS,
     GraspCall,
     MoveToCall,
     PlaceCall,
@@ -571,6 +573,60 @@ class SafetyGate:
                 )
         return None
 
+    def _validate_place(
+        self, call: PlaceCall, scene_state: SceneState
+    ) -> SafetyError | None:
+        """Validate PlaceCall preconditions for static zones and resting movable cubes."""
+        holding = scene_state.robot.holding
+        if holding is None:
+            return SafetyError(
+                code="PRECONDITION_FAILED",
+                message="Cannot place when gripper is not holding any object.",
+                field="destination",
+            )
+        dest_name = call.destination
+        safe_dest = _sanitize_str(dest_name)
+        dest_obj = scene_state.objects[dest_name]
+
+        if dest_name == "obstacle" or (
+            dest_name not in ALLOWED_DESTINATIONS and dest_name not in ALLOWED_TARGET_OBJECTS
+        ):
+            return SafetyError(
+                code="PRECONDITION_FAILED",
+                message=(
+                    f"Destination {safe_dest!r} is not an allowed static zone "
+                    f"{list(ALLOWED_DESTINATIONS)} or stackable cube {list(ALLOWED_TARGET_OBJECTS)}."
+                ),
+                field="destination",
+            )
+
+        if dest_name in ALLOWED_TARGET_OBJECTS:
+            if dest_name == holding:
+                return SafetyError(
+                    code="PRECONDITION_FAILED",
+                    message=f"Cannot stack held object {safe_dest!r} onto itself.",
+                    field="destination",
+                )
+            if dest_obj.in_gripper:
+                return SafetyError(
+                    code="PRECONDITION_FAILED",
+                    message=f"Cannot stack onto {safe_dest!r} while it is in gripper.",
+                    field="destination",
+                )
+            if not dest_obj.movable:
+                return SafetyError(
+                    code="PRECONDITION_FAILED",
+                    message=f"Stack destination {safe_dest!r} must be a movable cube.",
+                    field="destination",
+                )
+        elif dest_obj.movable:
+            return SafetyError(
+                code="PRECONDITION_FAILED",
+                message=f"Static zone {safe_dest!r} must not be movable.",
+                field="destination",
+            )
+        return None
+
     def _check_preconditions(
         self, call: SkillCall, scene_state: SceneState
     ) -> SafetyError | None:
@@ -589,12 +645,7 @@ class SafetyGate:
                     field="target",
                 )
         elif isinstance(call, PlaceCall):
-            if holding is None:
-                return SafetyError(
-                    code="PRECONDITION_FAILED",
-                    message="Cannot place when gripper is not holding any object.",
-                    field="destination",
-                )
+            return self._validate_place(call, scene_state)
         elif isinstance(call, PushAsideCall):
             if holding is not None:
                 return SafetyError(

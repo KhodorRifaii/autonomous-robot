@@ -9,6 +9,7 @@ on every single ``env.step()``.
 from __future__ import annotations
 
 import math
+import numbers
 from dataclasses import dataclass
 from typing import Callable
 
@@ -16,6 +17,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from robot_mem.contracts import (
+    ALLOWED_TARGET_OBJECTS,
     GraspCall,
     MoveToCall,
     PlaceCall,
@@ -24,7 +26,13 @@ from robot_mem.contracts import (
     SkillCall,
     SkillStatus,
 )
-from robot_mem.sim.env import BIN_CONTAINMENT_TOL_XY, TabletopPickPlaceEnv
+from robot_mem.sim.env import (
+    BIN_CONTAINMENT_TOL_XY,
+    CUBE_HALF_EXTENT,
+    STACK_CONTAINMENT_TOL_XY,
+    STACK_MIN_Z_DELTA,
+    TabletopPickPlaceEnv,
+)
 from robot_mem.sim.safety import DEFAULT_WORKSPACE_BOUNDS
 from robot_mem.sim.verifier import ExecutionMetrics
 
@@ -39,6 +47,7 @@ _DESCEND_POS_TOL = 0.012
 _BUDGET_MOVE_TO = 120
 _BUDGET_GRASP = 240
 _BUDGET_PLACE = 240
+_BUDGET_PLACE_STACK = 360
 _BUDGET_PUSH = 240
 
 
@@ -72,7 +81,18 @@ class StepContext:
         max_steps: int,
         speed_scale: float,
         workspace_bounds: dict[str, list[float]],
+        *,
+        step_callback: Callable[[int], None] | None = None,
+        step_callback_every: int = 3,
     ) -> None:
+        if step_callback is not None and not callable(step_callback):
+            raise ValueError("step_callback must be callable or None")
+        if (
+            isinstance(step_callback_every, (bool, np.bool_))
+            or not isinstance(step_callback_every, numbers.Integral)
+            or int(step_callback_every) < 1
+        ):
+            raise ValueError("step_callback_every must be a non-bool integer >= 1")
         self.env = env
         self._step_fn = step_fn
         self.max_steps = int(max_steps)
@@ -86,6 +106,8 @@ class StepContext:
             [self.workspace_bounds["x"][1], self.workspace_bounds["y"][1], self.workspace_bounds["z"][1]],
             dtype=np.float64,
         )
+        self._step_callback = step_callback
+        self._step_callback_every = int(step_callback_every)
         self.steps_taken = 0
 
     @property
@@ -109,6 +131,8 @@ class StepContext:
         force_err = self._step_fn(action, self.speed_scale)
         if force_err is not None:
             raise ForceAbortException(force_err, self.steps_taken)
+        if self._step_callback is not None and (self.steps_taken % self._step_callback_every == 0):
+            self._step_callback(self.steps_taken)
         return True
 
 
@@ -173,16 +197,18 @@ def _servo_to_pose(
     *,
     pos_tol: float = _POS_TOL,
     max_phase_steps: int = 80,
+    speed_override: float | None = None,
     abort_if: Callable[[], bool] | None = None,
     on_step: Callable[[int], None] | None = None,
 ) -> tuple[bool, bool]:
     """Servo EE toward target pose. Returns ``(reached, aborted_by_predicate)``."""
     safe_target = np.clip(target_pos, ctx.ws_lo, ctx.ws_hi)
+    eff_speed = ctx.speed_scale if speed_override is None else min(ctx.speed_scale, float(speed_override))
     for phase_tick in range(1, max_phase_steps + 1):
         if abort_if is not None and abort_if():
             return False, True
         action, dist = _compute_pose_action(
-            ctx.env, safe_target, target_rot, gripper_cmd, ctx.speed_scale, ctx.ws_lo, ctx.ws_hi
+            ctx.env, safe_target, target_rot, gripper_cmd, eff_speed, ctx.ws_lo, ctx.ws_hi
         )
         if dist <= pos_tol:
             return True, False
@@ -191,7 +217,7 @@ def _servo_to_pose(
         if on_step is not None:
             on_step(phase_tick)
     _, final_dist = _compute_pose_action(
-        ctx.env, safe_target, target_rot, gripper_cmd, ctx.speed_scale, ctx.ws_lo, ctx.ws_hi
+        ctx.env, safe_target, target_rot, gripper_cmd, eff_speed, ctx.ws_lo, ctx.ws_hi
     )
     return final_dist <= pos_tol * 1.35, False
 
@@ -225,10 +251,21 @@ def execute_move_to(
     call: MoveToCall,
     step_fn: Callable[[np.ndarray, float], SafetyError | None],
     workspace_bounds: dict[str, list[float]] | None = None,
+    *,
+    step_callback: Callable[[int], None] | None = None,
+    step_callback_every: int = 3,
 ) -> SkillExecutionOutcome:
     """Move end-effector smoothly to ``call.target_xyz``."""
     ws = workspace_bounds or DEFAULT_WORKSPACE_BOUNDS
-    ctx = StepContext(env, step_fn, _BUDGET_MOVE_TO, call.speed_scale, ws)
+    ctx = StepContext(
+        env,
+        step_fn,
+        _BUDGET_MOVE_TO,
+        call.speed_scale,
+        ws,
+        step_callback=step_callback,
+        step_callback_every=step_callback_every,
+    )
     target_pos = np.clip(np.array(call.target_xyz, dtype=np.float64), ctx.ws_lo, ctx.ws_hi)
     holding = any(env.is_object_grasped(n) for n in env.scene_objects)
     gripper_cmd = 1.0 if holding else -1.0
@@ -282,10 +319,20 @@ def execute_grasp(
     *,
     metrics: ExecutionMetrics | None = None,
     on_descent_step: Callable[[int], None] | None = None,
+    step_callback: Callable[[int], None] | None = None,
+    step_callback_every: int = 3,
 ) -> SkillExecutionOutcome:
     """Hover over target, descend with offsets/pitch, close gripper, lift, and verify."""
     ws = workspace_bounds or DEFAULT_WORKSPACE_BOUNDS
-    ctx = StepContext(env, step_fn, _BUDGET_GRASP, call.speed_scale, ws)
+    ctx = StepContext(
+        env,
+        step_fn,
+        _BUDGET_GRASP,
+        call.speed_scale,
+        ws,
+        step_callback=step_callback,
+        step_callback_every=step_callback_every,
+    )
     z_min, z_max = ctx.workspace_bounds["z"]
     obj_pos, obj_quat = env.get_object_pose(call.target)
     table_z = float(env.table_offset[2])
@@ -458,10 +505,26 @@ def execute_place(
     workspace_bounds: dict[str, list[float]] | None = None,
     *,
     metrics: ExecutionMetrics | None = None,
+    step_callback: Callable[[int], None] | None = None,
+    step_callback_every: int = 3,
 ) -> SkillExecutionOutcome:
     """Transport held object over destination, descend, open gripper, and retreat."""
     ws = workspace_bounds or DEFAULT_WORKSPACE_BOUNDS
-    ctx = StepContext(env, step_fn, _BUDGET_PLACE, call.speed_scale, ws)
+    is_stacking = (
+        call.target_xyz is None
+        and call.destination in ALLOWED_TARGET_OBJECTS
+        and env.is_object_movable(call.destination)
+    )
+    budget = _BUDGET_PLACE_STACK if is_stacking else _BUDGET_PLACE
+    ctx = StepContext(
+        env,
+        step_fn,
+        budget,
+        call.speed_scale,
+        ws,
+        step_callback=step_callback,
+        step_callback_every=step_callback_every,
+    )
     z_min, z_max = ctx.workspace_bounds["z"]
     dest_pos, _ = env.get_object_pose(call.destination)
     dest_bbox = env.object_bboxes[call.destination]
@@ -479,9 +542,14 @@ def execute_place(
         surface_z = float(dest_pos[2]) + 0.5 * float(dest_bbox[2])
 
     held_half_z = 0.5 * float(held_bbox[2])
-    release_z = min(max(surface_z + float(call.release_height) + held_half_z, z_min), z_max)
-    hover_z = max(release_z, min(surface_z + 0.16, z_max))
-    retreat_z = max(release_z, min(surface_z + 0.16, z_max))
+    if is_stacking:
+        release_z = min(max(surface_z + CUBE_HALF_EXTENT + 0.008, z_min), z_max)
+        hover_z = max(release_z, min(surface_z + 0.12, z_max))
+        retreat_z = max(release_z, min(release_z + 0.12, z_max))
+    else:
+        release_z = min(max(surface_z + float(call.release_height) + held_half_z, z_min), z_max)
+        hover_z = max(release_z, min(surface_z + 0.16, z_max))
+        retreat_z = max(release_z, min(surface_z + 0.16, z_max))
 
     hover_pos = np.array([tx, ty, hover_z], dtype=np.float64)
     release_pos = np.array([tx, ty, release_z], dtype=np.float64)
@@ -498,8 +566,8 @@ def execute_place(
             hover_pos,
             target_rot,
             1.0,
-            pos_tol=0.018,
-            max_phase_steps=85,
+            pos_tol=0.010 if is_stacking else 0.018,
+            max_phase_steps=100 if is_stacking else 85,
             abort_if=dropped_mid_transit,
         )
         if dropped:
@@ -517,14 +585,26 @@ def execute_place(
                 steps_taken=ctx.steps_taken,
             )
 
-        # Phase 2: descend cleanly to release height
+        if is_stacking:
+            # Re-read live base cube pose directly before slow precision descent
+            live_dest_pos, _ = env.get_object_pose(call.destination)
+            tx = float(live_dest_pos[0])
+            ty = float(live_dest_pos[1])
+            surface_z = float(live_dest_pos[2]) + 0.5 * float(dest_bbox[2])
+            release_z = min(max(surface_z + CUBE_HALF_EXTENT + 0.008, z_min), z_max)
+            retreat_z = max(release_z, min(release_z + 0.12, z_max))
+            release_pos = np.array([tx, ty, release_z], dtype=np.float64)
+            retreat_pos = np.array([tx, ty, retreat_z], dtype=np.float64)
+
+        # Phase 2: descend cleanly to release height (slow precision descent for stacking)
         reached_release, dropped = _servo_to_pose(
             ctx,
             release_pos,
             target_rot,
             1.0,
-            pos_tol=0.014,
-            max_phase_steps=65,
+            pos_tol=0.007 if is_stacking else 0.014,
+            max_phase_steps=95 if is_stacking else 65,
+            speed_override=min(call.speed_scale, 0.30) if is_stacking else None,
             abort_if=dropped_mid_transit,
         )
         if dropped:
@@ -542,7 +622,7 @@ def execute_place(
                 steps_taken=ctx.steps_taken,
             )
 
-        # Phase 3: open gripper to release object
+        # Phase 3: open gripper gently to release object (extra settle ticks for stacking)
         if not _hold_gripper(ctx, release_pos, target_rot, -1.0, steps=14):
             return SkillExecutionOutcome(
                 ok=False,
@@ -550,10 +630,24 @@ def execute_place(
                 verifier_signal="timeout",
                 steps_taken=ctx.steps_taken,
             )
+        if is_stacking:
+            if not _hold_gripper(ctx, release_pos, target_rot, -1.0, steps=min(10, ctx.remaining)):
+                return SkillExecutionOutcome(
+                    ok=False,
+                    status="TIMEOUT",
+                    verifier_signal="timeout",
+                    steps_taken=ctx.steps_taken,
+                )
 
-        # Phase 4: retreat upward cleanly
+        # Phase 4: retract straight upward cleanly so fingers never clip the cube
         reached_retreat, _ = _servo_to_pose(
-            ctx, retreat_pos, target_rot, -1.0, pos_tol=0.025, max_phase_steps=50
+            ctx,
+            retreat_pos,
+            target_rot,
+            -1.0,
+            pos_tol=0.020 if is_stacking else 0.025,
+            max_phase_steps=60 if is_stacking else 50,
+            speed_override=min(call.speed_scale, 0.35) if is_stacking else None,
         )
         if not reached_retreat and ctx.remaining <= 0:
             return SkillExecutionOutcome(
@@ -576,6 +670,33 @@ def execute_place(
 
     final_pos, _ = env.get_object_pose(held_object)
     still_held = env.is_object_grasped(held_object)
+    if is_stacking:
+        final_dest_pos, _ = env.get_object_pose(call.destination)
+        xy_dist = float(np.linalg.norm(final_pos[:2] - final_dest_pos[:2]))
+        if metrics is not None:
+            metrics.final_bin_xy_error = xy_dist
+        held_speed = float(np.linalg.norm(env.get_object_linvel(held_object)))
+        dest_speed = float(np.linalg.norm(env.get_object_linvel(call.destination)))
+        if (
+            not still_held
+            and xy_dist < STACK_CONTAINMENT_TOL_XY
+            and float(final_pos[2]) > float(final_dest_pos[2]) + STACK_MIN_Z_DELTA
+            and held_speed < 0.05
+            and dest_speed < 0.05
+        ):
+            return SkillExecutionOutcome(
+                ok=True,
+                status="SUCCESS",
+                verifier_signal="ok",
+                steps_taken=ctx.steps_taken,
+            )
+        return SkillExecutionOutcome(
+            ok=False,
+            status="EXECUTION_FAILED",
+            verifier_signal="target_not_reached",
+            steps_taken=ctx.steps_taken,
+        )
+
     err_x = abs(float(final_pos[0]) - tx)
     err_y = abs(float(final_pos[1]) - ty)
     if metrics is not None:
@@ -601,10 +722,21 @@ def execute_push_aside(
     call: PushAsideCall,
     step_fn: Callable[[np.ndarray, float], SafetyError | None],
     workspace_bounds: dict[str, list[float]] | None = None,
+    *,
+    step_callback: Callable[[int], None] | None = None,
+    step_callback_every: int = 3,
 ) -> SkillExecutionOutcome:
     """Approach side of target with closed fingers, push by (dx, dy), and retreat."""
     ws = workspace_bounds or DEFAULT_WORKSPACE_BOUNDS
-    ctx = StepContext(env, step_fn, _BUDGET_PUSH, call.speed_scale, ws)
+    ctx = StepContext(
+        env,
+        step_fn,
+        _BUDGET_PUSH,
+        call.speed_scale,
+        ws,
+        step_callback=step_callback,
+        step_callback_every=step_callback_every,
+    )
     z_min, z_max = ctx.workspace_bounds["z"]
     start_pos, _ = env.get_object_pose(call.target)
     com_pos = env.get_object_com(call.target)
@@ -624,9 +756,10 @@ def execute_push_aside(
     bbox = env.object_bboxes[call.target]
     half_along = abs(float(unit_dir[0])) * (bbox[0] * 0.5) + abs(float(unit_dir[1])) * (bbox[1] * 0.5)
     standoff = max(0.065, half_along + 0.042)
-    # For tall bridge/arch obstacles (bbox_z > 0.06 m), push directly against the solid roof
-    # clear of low tabletop objects; for compact objects, push through the center of mass.
-    raw_push_z = float(start_pos[2]) + 0.38 * bbox[2] if bbox[2] > 0.06 else float(com_pos[2])
+    # For tall bridge/arch obstacles (bbox_z > 0.06 m), push near the lower roof / COM
+    # clear of low tabletop cubes so the arch glides aside smoothly without flipping.
+    is_tall_arch = bbox[2] > 0.06
+    raw_push_z = float(start_pos[2]) + 0.28 * bbox[2] if is_tall_arch else float(com_pos[2])
     push_z = min(max(table_z + 0.024, raw_push_z, z_min), z_max)
     hover_z = max(push_z, min(push_z + 0.11, z_max))
     retreat_z = max(push_z, min(push_z + 0.12, z_max))
@@ -665,7 +798,13 @@ def execute_push_aside(
             )
 
         reached_end, _ = _servo_to_pose(
-            ctx, push_end, target_rot, 1.0, pos_tol=0.02, max_phase_steps=95
+            ctx,
+            push_end,
+            target_rot,
+            1.0,
+            pos_tol=0.02,
+            max_phase_steps=95,
+            speed_override=min(call.speed_scale, 0.40) if is_tall_arch else None,
         )
         if not reached_end and ctx.remaining <= 0:
             return SkillExecutionOutcome(
@@ -712,11 +851,20 @@ def dispatch_skill(
     *,
     metrics: ExecutionMetrics | None = None,
     on_descent_step: Callable[[int], None] | None = None,
+    step_callback: Callable[[int], None] | None = None,
+    step_callback_every: int = 3,
 ) -> SkillExecutionOutcome:
     """Dispatch a SafetyGate-approved SkillCall to its System-1 controller."""
     ws = workspace_bounds or DEFAULT_WORKSPACE_BOUNDS
     if isinstance(call, MoveToCall):
-        return execute_move_to(env, call, step_fn, ws)
+        return execute_move_to(
+            env,
+            call,
+            step_fn,
+            ws,
+            step_callback=step_callback,
+            step_callback_every=step_callback_every,
+        )
     if isinstance(call, GraspCall):
         return execute_grasp(
             env,
@@ -725,6 +873,8 @@ def dispatch_skill(
             ws,
             metrics=metrics,
             on_descent_step=on_descent_step,
+            step_callback=step_callback,
+            step_callback_every=step_callback_every,
         )
     if isinstance(call, PlaceCall):
         if held_object is None:
@@ -734,9 +884,25 @@ def dispatch_skill(
                 verifier_signal="object_dropped",
                 steps_taken=0,
             )
-        return execute_place(env, call, held_object, step_fn, ws, metrics=metrics)
+        return execute_place(
+            env,
+            call,
+            held_object,
+            step_fn,
+            ws,
+            metrics=metrics,
+            step_callback=step_callback,
+            step_callback_every=step_callback_every,
+        )
     if isinstance(call, PushAsideCall):
-        return execute_push_aside(env, call, step_fn, ws)
+        return execute_push_aside(
+            env,
+            call,
+            step_fn,
+            ws,
+            step_callback=step_callback,
+            step_callback_every=step_callback_every,
+        )
     return SkillExecutionOutcome(
         ok=False,
         status="EXECUTION_FAILED",

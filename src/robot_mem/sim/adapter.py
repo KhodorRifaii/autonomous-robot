@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import numbers
 import time
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 import numpy as np
 
 from robot_mem.contracts import (
     ALLOWED_CAMERAS,
+    ALLOWED_DESTINATIONS,
     ALLOWED_TARGET_OBJECTS,
     GoalSpec,
     GraspCall,
@@ -33,6 +35,23 @@ from robot_mem.sim.skills import dispatch_skill
 from robot_mem.sim.verifier import ExecutionMetrics, OutcomeVerifier
 
 _GOAL_INSTRUCTION = "Pick up red_cube and place it inside bin."
+_MAX_GOAL_INSTRUCTION_LEN = 512
+
+
+def _validate_step_callback(
+    callback: Callable[[int], None] | None,
+    every: int,
+) -> tuple[Callable[[int], None] | None, int]:
+    """Fail-closed validation for intermediate physics-step callbacks."""
+    if callback is not None and not callable(callback):
+        raise ValueError(f"step_callback must be callable or None, got {type(callback).__name__}")
+    if (
+        isinstance(every, (bool, np.bool_))
+        or not isinstance(every, numbers.Integral)
+        or int(every) < 1
+    ):
+        raise ValueError(f"step_callback_every must be a non-bool integer >= 1, got {every!r}")
+    return callback, int(every)
 
 
 def _uninitialized_scene_state() -> SceneState:
@@ -78,7 +97,10 @@ class SimAdapter:
         safety_gate: SafetyGate | None = None,
         recorder: RolloutRecorder | None = None,
         verifier: OutcomeVerifier | None = None,
+        step_callback: Callable[[int], None] | None = None,
+        step_callback_every: int = 3,
     ) -> None:
+        validated_cb, validated_every = _validate_step_callback(step_callback, step_callback_every)
         self._perturbation: PerturbationConfig = resolve_perturbation_config(
             perturbation, scenario
         )
@@ -96,6 +118,8 @@ class SimAdapter:
         self.safety_gate = safety_gate or SafetyGate()
         self.verifier = verifier or OutcomeVerifier()
         self._recorder: RolloutRecorder | None = recorder
+        self._step_callback: Callable[[int], None] | None = validated_cb
+        self._step_callback_every: int = validated_every
         self._initialized = False
         self._closed = False
         self._seed = 0
@@ -106,6 +130,7 @@ class SimAdapter:
         self._active_metrics: ExecutionMetrics | None = None
         self._target_object: str = "red_cube"
         self._destination: str = "bin"
+        self._instruction: str | None = None
 
     @property
     def scenario(self) -> ScenarioName:
@@ -126,6 +151,16 @@ class SimAdapter:
     def attach_recorder(self, recorder: RolloutRecorder | None) -> None:
         """Attach or detach a RolloutRecorder for automatic frame capture during skills."""
         self._recorder = recorder
+
+    def set_step_callback(
+        self,
+        callback: Callable[[int], None] | None,
+        every: int = 3,
+    ) -> None:
+        """Configure an optional intermediate physics-tick callback for live streaming."""
+        validated_cb, validated_every = _validate_step_callback(callback, every)
+        self._step_callback = validated_cb
+        self._step_callback_every = validated_every
 
     @property
     def last_reset_settle_steps(self) -> int:
@@ -149,22 +184,27 @@ class SimAdapter:
             raise RuntimeError("Cannot reset a closed SimAdapter")
         if (
             not isinstance(target_object, str)
+            or target_object not in ALLOWED_TARGET_OBJECTS
             or target_object not in self._env.scene_objects
             or not self._env.is_object_movable(target_object)
         ):
             raise ValueError(
-                f"Invalid target_object {target_object!r}: must be a movable scene object."
+                f"Invalid target_object {target_object!r}: must be an allowed movable target cube "
+                f"in {ALLOWED_TARGET_OBJECTS}."
             )
         if (
             not isinstance(destination, str)
+            or destination not in ALLOWED_DESTINATIONS
             or destination not in self._env.scene_objects
             or self._env.is_object_movable(destination)
         ):
             raise ValueError(
-                f"Invalid destination {destination!r}: must be a static scene destination."
+                f"Invalid destination {destination!r}: must be an allowed static destination "
+                f"in {ALLOWED_DESTINATIONS}."
             )
         self._target_object = target_object
         self._destination = destination
+        self._instruction = None
         self._seed = int(seed)
         self._env.reset_seed(self._seed)
         self._step = 0
@@ -175,6 +215,59 @@ class SimAdapter:
         self._initialized = True
         if self._recorder is not None:
             self._recorder.capture(self)
+        return self.get_scene_state()
+
+    def set_goal(
+        self,
+        *,
+        target_object: str,
+        destination: str,
+        instruction: str | None = None,
+    ) -> SceneState:
+        """Switch active tabletop goal without resetting MuJoCo physics state."""
+        if self._closed or not self._initialized:
+            raise RuntimeError("SimAdapter is not initialized; call reset() first")
+        if (
+            not isinstance(target_object, str)
+            or target_object not in ALLOWED_TARGET_OBJECTS
+            or target_object not in self._env.scene_objects
+            or not self._env.is_object_movable(target_object)
+        ):
+            raise ValueError(
+                f"Invalid target_object {target_object!r}: must be an allowed movable cube "
+                f"in {ALLOWED_TARGET_OBJECTS}."
+            )
+        if (
+            not isinstance(destination, str)
+            or (
+                destination not in ALLOWED_DESTINATIONS
+                and destination not in ALLOWED_TARGET_OBJECTS
+            )
+            or destination not in self._env.scene_objects
+            or destination == target_object
+        ):
+            raise ValueError(
+                f"Invalid destination {destination!r}: must be a distinct zone in "
+                f"{ALLOWED_DESTINATIONS} or cube in {ALLOWED_TARGET_OBJECTS}."
+            )
+        if instruction is not None:
+            if not isinstance(instruction, str):
+                raise ValueError(f"instruction must be a string or None, got {type(instruction).__name__}")
+            try:
+                instruction.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError("instruction contains invalid UTF-8 lone surrogate characters") from exc
+            cleaned_instruction = instruction.strip()
+            if not cleaned_instruction or len(cleaned_instruction) > _MAX_GOAL_INSTRUCTION_LEN:
+                raise ValueError(
+                    f"instruction must be non-empty and <= {_MAX_GOAL_INSTRUCTION_LEN} characters"
+                )
+            self._instruction = cleaned_instruction
+        else:
+            self._instruction = None
+
+        self._target_object = target_object
+        self._destination = destination
         return self.get_scene_state()
 
     def _scene_id(self) -> str:
@@ -229,8 +322,14 @@ class SimAdapter:
         )
 
         dest_pos, _ = self._env.get_object_pose(self._destination)
+        if self._instruction is not None:
+            goal_instruction = self._instruction
+        elif self._destination in ALLOWED_TARGET_OBJECTS:
+            goal_instruction = f"Stack {self._target_object} on top of {self._destination}."
+        else:
+            goal_instruction = f"Pick up {self._target_object} and place it inside {self._destination}."
         goal = GoalSpec(
-            instruction=f"Pick up {self._target_object} and place it inside {self._destination}.",
+            instruction=goal_instruction,
             target_object=self._target_object,
             destination=self._destination,
             destination_xyz=(float(dest_pos[0]), float(dest_pos[1]), float(dest_pos[2])),
@@ -303,8 +402,20 @@ class SimAdapter:
             return force_err
         return None
 
-    def execute_skill(self, call: SkillCall | dict[str, Any]) -> SkillResult:
+    def execute_skill(
+        self,
+        call: SkillCall | dict[str, Any],
+        *,
+        step_callback: Callable[[int], None] | None = None,
+        step_callback_every: int | None = None,
+    ) -> SkillResult:
         """Validate ``call`` with SafetyGate, execute one System-1 skill, and classify outcome."""
+        eff_cb = step_callback if step_callback is not None else self._step_callback
+        eff_every = (
+            step_callback_every if step_callback_every is not None else self._step_callback_every
+        )
+        eff_cb, eff_every = _validate_step_callback(eff_cb, eff_every)
+
         t0 = time.perf_counter()
 
         env_ready = self._initialized and not self._closed
@@ -388,6 +499,8 @@ class SimAdapter:
                 self.safety_gate.copy_workspace_bounds(),
                 metrics=metrics,
                 on_descent_step=on_descent_step,
+                step_callback=eff_cb,
+                step_callback_every=eff_every,
             )
             if self._recorder is not None:
                 self._recorder.capture(self)
@@ -560,6 +673,7 @@ class SimAdapter:
             self._env.close()
         finally:
             self._recorder = None
+            self._step_callback = None
 
     def __enter__(self) -> SimAdapter:
         return self

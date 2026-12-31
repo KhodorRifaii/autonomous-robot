@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import os
 import shutil
 import sys
@@ -42,13 +43,16 @@ _LEARNING_SCENARIOS: tuple[ScenarioName, ...] = ("blocking_obstacle", "slippery_
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Live 3D & headless learning showcase (Phase 4A)."
+        description="Live 3D & headless learning showcase (Phase 5A)."
     )
     parser.add_argument(
         "--mode",
-        choices=("learning", "clutter"),
+        choices=("learning", "clutter", "tower"),
         default="learning",
-        help="Showcase mode: 'learning' (Trial 1 vs Trial 2 memory) or 'clutter' (multi-object sort).",
+        help=(
+            "Showcase mode: 'learning' (Trial 1 vs Trial 2 memory), "
+            "'clutter' (multi-object sort), or 'tower' (3-cube vertical stacking)."
+        ),
     )
     parser.add_argument("--seed", type=int, default=0, help="Starting random seed (default: 0).")
     parser.add_argument(
@@ -74,7 +78,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional SQLite episodic memory DB path (default: secure temp dir cleaned on exit).",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.max_episodes < 0:
+        parser.error(f"--max-episodes must be >= 0, got {args.max_episodes}")
+    if not math.isfinite(args.max_seconds) or args.max_seconds < 0.0:
+        parser.error(f"--max-seconds must be a finite number >= 0.0, got {args.max_seconds}")
+    return args
 
 
 def _timed_out(start_time: float, max_seconds: float) -> bool:
@@ -336,10 +345,139 @@ def _run_clutter_mode(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_tower_mode(args: argparse.Namespace) -> int:
+    start_time = time.monotonic()
+    headless = bool(args.headless)
+    viewer = not headless
+    episodes_done = 0
+    effective_max_episodes = args.max_episodes if args.max_episodes > 0 else (1 if headless else 0)
+    all_built = True
+
+    with SimAdapter(
+        scenario="multi_object_clutter",
+        viewer=viewer,
+        viewer_realtime=viewer,
+        camera_height=120,
+        camera_width=160,
+    ) as adapter:
+        while True:
+            if effective_max_episodes > 0 and episodes_done >= effective_max_episodes:
+                break
+            if _timed_out(start_time, args.max_seconds):
+                break
+            if viewer and not adapter.is_viewer_running():
+                break
+
+            seed = args.seed + episodes_done
+            trial = episodes_done + 1
+            step_idx = 0
+            safety_violations = 0
+            state = adapter.reset(seed=seed, target_object="red_cube", destination="bin")
+
+            def _exec(call: Any) -> Any:
+                nonlocal step_idx, safety_violations
+                res = adapter.execute_skill(call)
+                is_violation = res.safety_error is not None or res.status == "REJECTED_BY_SAFETY"
+                if is_violation:
+                    safety_violations += 1
+                _print_banner(
+                    scenario="multi_object_clutter",
+                    trial=trial,
+                    step=step_idx,
+                    skill=str(call.skill),
+                    safety="BLOCKED" if is_violation else "OK",
+                    verifier=str(res.verifier_signal),
+                    memory="tower",
+                )
+                step_idx += 1
+                return res
+
+            # 1) Clear straddling obstacle arch smoothly
+            obs_x = float(state.objects["obstacle"].pos_xyz[0])
+            push_dx = 0.18 if obs_x <= 0.0 else -0.18
+            _exec(PushAsideCall(target="obstacle", dx=push_dx, dy=0.0, speed_scale=0.45))
+
+            if (viewer and not adapter.is_viewer_running()) or _timed_out(
+                start_time, args.max_seconds
+            ):
+                break
+
+            # 2) Place red_cube onto bin
+            red_ok = False
+            if _exec(GraspCall(target="red_cube", speed_scale=0.5)).ok:
+                r_p1 = _exec(PlaceCall(destination="bin", speed_scale=0.5))
+                red_ok = bool(r_p1.ok and r_p1.task_success)
+
+            if (viewer and not adapter.is_viewer_running()) or _timed_out(
+                start_time, args.max_seconds
+            ):
+                break
+
+            # 3) Stack blue_cube squarely onto red_cube
+            blue_ok = False
+            if red_ok:
+                adapter.set_goal(target_object="blue_cube", destination="red_cube")
+                if _exec(GraspCall(target="blue_cube", speed_scale=0.5)).ok:
+                    r_p2 = _exec(PlaceCall(destination="red_cube", speed_scale=0.4))
+                    blue_ok = bool(r_p2.ok and r_p2.task_success)
+
+            if (viewer and not adapter.is_viewer_running()) or _timed_out(
+                start_time, args.max_seconds
+            ):
+                break
+
+            # 4) Stack green_cube squarely onto blue_cube
+            green_ok = False
+            if blue_ok:
+                adapter.set_goal(target_object="green_cube", destination="blue_cube")
+                if _exec(GraspCall(target="green_cube", speed_scale=0.5)).ok:
+                    r_p3 = _exec(PlaceCall(destination="blue_cube", speed_scale=0.4))
+                    green_ok = bool(r_p3.ok and r_p3.task_success)
+
+            final_state = adapter.get_scene_state()
+            z_red = final_state.objects["red_cube"].pos_xyz[2]
+            z_blue = final_state.objects["blue_cube"].pos_xyz[2]
+            z_green = final_state.objects["green_cube"].pos_xyz[2]
+            built = bool(
+                red_ok
+                and blue_ok
+                and green_ok
+                and z_green > z_blue > z_red
+                and safety_violations == 0
+            )
+            if built:
+                print(
+                    f"[demo_live] 3-CUBE TOWER BUILT! z_red={z_red:.4f} z_blue={z_blue:.4f} "
+                    f"z_green={z_green:.4f} safety_violations={safety_violations}",
+                    flush=True,
+                )
+            else:
+                all_built = False
+                print(
+                    f"[demo_live] TOWER INCOMPLETE red_ok={red_ok} blue_ok={blue_ok} "
+                    f"green_ok={green_ok} z_red={z_red:.4f} z_blue={z_blue:.4f} "
+                    f"z_green={z_green:.4f} safety_violations={safety_violations}",
+                    flush=True,
+                )
+
+            episodes_done += 1
+            _pause_if_interactive(
+                adapter,
+                headless=headless,
+                seconds=1.2,
+                start_time=start_time,
+                max_seconds=args.max_seconds,
+            )
+
+    return 0 if all_built else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.mode == "learning":
         return asyncio.run(_run_learning_mode(args))
+    if args.mode == "tower":
+        return _run_tower_mode(args)
     return _run_clutter_mode(args)
 
 

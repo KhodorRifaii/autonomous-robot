@@ -18,7 +18,12 @@ from typing import Any
 
 import numpy as np
 
-from robot_mem.contracts import MAX_NUDGE_DELTA_M, PerturbationConfig, ScenarioName
+from robot_mem.contracts import (
+    ALLOWED_TARGET_OBJECTS,
+    MAX_NUDGE_DELTA_M,
+    PerturbationConfig,
+    ScenarioName,
+)
 
 
 def _guard_darwin_gl() -> None:
@@ -48,10 +53,13 @@ CUBE_HALF_EXTENT = 0.022
 DEFAULT_CUBE_FRICTION = (1.0, 0.005, 0.0001)
 BIN_HALF_EXTENTS = (0.09, 0.09, 0.004)
 BIN_POSITION = (0.0, 0.18, TABLE_OFFSET[2] + BIN_HALF_EXTENTS[2])
-SORT_ZONE_POSITION = (-0.18, 0.16, TABLE_OFFSET[2] + BIN_HALF_EXTENTS[2])
+MULTI_BIN_POSITION = (0.12, 0.18, TABLE_OFFSET[2] + BIN_HALF_EXTENTS[2])
+SORT_ZONE_POSITION = (-0.16, 0.18, TABLE_OFFSET[2] + BIN_HALF_EXTENTS[2])
 
 # Strict containment margin: 0.058 + 0.022 * sqrt(2) ~= 0.0891 < 0.09 bin half-extent
 BIN_CONTAINMENT_TOL_XY = 0.058
+STACK_CONTAINMENT_TOL_XY = 0.028
+STACK_MIN_Z_DELTA = 0.032
 
 # Legacy Phase-1 static overhead obstacle (enable_obstacle=True in clean mode)
 OBSTACLE_HALF_EXTENTS = (0.08, 0.04, 0.015)
@@ -290,6 +298,40 @@ class TabletopPickPlaceEnv(ManipulationEnv):
             rng=self.rng,
         )
 
+    def _build_tray_pad(
+        self,
+        name: str,
+        base_rgba: list[float],
+        rim_rgba: list[float],
+    ) -> CompositeObject:
+        """Build a recessed-look static tray pad with low-profile visual/edge rims."""
+        hx, hy, hz = BIN_HALF_EXTENTS
+        rim_w = 0.002
+        rim_hz = 0.003
+        rim_z = 0.003
+        return CompositeObject(
+            name=name,
+            total_size=[2.0 * hx, 2.0 * hy, 2.0 * hz],
+            geom_types=["box", "box", "box", "box", "box"],
+            geom_locations=[
+                [0.0, 0.0, 0.0],
+                [0.0, hy - rim_w, rim_z],
+                [0.0, -(hy - rim_w), rim_z],
+                [hx - rim_w, 0.0, rim_z],
+                [-(hx - rim_w), 0.0, rim_z],
+            ],
+            geom_sizes=[
+                [hx, hy, hz],
+                [hx, rim_w, rim_hz],
+                [hx, rim_w, rim_hz],
+                [rim_w, hy - 2.0 * rim_w, rim_hz],
+                [rim_w, hy - 2.0 * rim_w, rim_hz],
+            ],
+            geom_rgbas=[base_rgba, rim_rgba, rim_rgba, rim_rgba, rim_rgba],
+            locations_relative_to_center=True,
+            joints=None,
+        )
+
     def _build_blocking_obstacle(self) -> tuple[CompositeObject, tuple[float, float, float]]:
         """Build the symmetric movable straddling arch obstacle over red_cube."""
         obs_hx, _, obs_hz = BLOCKING_OBSTACLE_HALF_EXTENTS
@@ -341,21 +383,33 @@ class TabletopPickPlaceEnv(ManipulationEnv):
             table_offset=self.table_offset,
         )
         mujoco_arena.set_origin([0.0, 0.0, 0.0])
+        if self.scenario == "multi_object_clutter":
+            mujoco_arena.table_visual.attrib.pop("material", None)
+            mujoco_arena.table_visual.set("rgba", "0.18 0.21 0.26 1.0")
 
         self.red_cube = self._build_red_cube()
 
-        bin_pos = (
-            self.perturbation.swapped_bin_pos
-            if self.scenario == "swapped_layout"
-            else BIN_POSITION
-        )
-        self.bin_pad = BoxObject(
-            name="bin",
-            size=list(BIN_HALF_EXTENTS),
-            rgba=[0.15, 0.45, 0.85, 1.0],
-            joints=None,
-            rng=self.rng,
-        )
+        if self.scenario == "swapped_layout":
+            bin_pos = self.perturbation.swapped_bin_pos
+        elif self.scenario == "multi_object_clutter":
+            bin_pos = MULTI_BIN_POSITION
+        else:
+            bin_pos = BIN_POSITION
+
+        if self.scenario == "multi_object_clutter":
+            self.bin_pad = self._build_tray_pad(
+                name="bin",
+                base_rgba=[0.16, 0.44, 0.82, 1.0],
+                rim_rgba=[0.36, 0.66, 0.98, 1.0],
+            )
+        else:
+            self.bin_pad = BoxObject(
+                name="bin",
+                size=list(BIN_HALF_EXTENTS),
+                rgba=[0.15, 0.45, 0.85, 1.0],
+                joints=None,
+                rng=self.rng,
+            )
         self.bin_pad.get_obj().set("pos", array_to_string(np.array(bin_pos, dtype=np.float64)))
 
         mujoco_objects: list[Any] = [self.red_cube, self.bin_pad]
@@ -384,12 +438,10 @@ class TabletopPickPlaceEnv(ManipulationEnv):
         if self.scenario == "multi_object_clutter":
             self.blue_cube = self._build_colored_cube("blue_cube", [0.18, 0.35, 0.85, 1.0])
             self.green_cube = self._build_colored_cube("green_cube", [0.15, 0.72, 0.35, 1.0])
-            self.sort_zone_pad = BoxObject(
+            self.sort_zone_pad = self._build_tray_pad(
                 name="sort_zone",
-                size=list(BIN_HALF_EXTENTS),
-                rgba=[0.90, 0.62, 0.15, 1.0],
-                joints=None,
-                rng=self.rng,
+                base_rgba=[0.84, 0.56, 0.14, 1.0],
+                rim_rgba=[0.98, 0.76, 0.34, 1.0],
             )
             self.sort_zone_pad.get_obj().set(
                 "pos", array_to_string(np.array(SORT_ZONE_POSITION, dtype=np.float64))
@@ -477,6 +529,18 @@ class TabletopPickPlaceEnv(ManipulationEnv):
         if self.scenario == "slippery_grasp" or self.cube_friction is not None:
             mj_model = self.sim.model._model
             for geom_name in self.red_cube.contact_geoms:
+                try:
+                    gid = self.sim.model.geom_name2id(geom_name)
+                    mj_model.geom_priority[gid] = 1
+                except Exception:
+                    continue
+
+        # Raise movable blocking arch geom priority above table (priority=0, mu=1.0)
+        # so BLOCKING_OBSTACLE_FRICTION (0.10) takes effect and the arch slides smoothly
+        # without flipping over during push_aside.
+        if self.obstacle is not None and self.is_object_movable("obstacle"):
+            mj_model = self.sim.model._model
+            for geom_name in self.obstacle.contact_geoms:
                 try:
                     gid = self.sim.model.geom_name2id(geom_name)
                     mj_model.geom_priority[gid] = 1
@@ -894,18 +958,35 @@ class TabletopPickPlaceEnv(ManipulationEnv):
         target_object: str = "red_cube",
         destination: str = "bin",
     ) -> bool:
-        """Return True iff target_object rests strictly inside destination and is not held."""
+        """Return True iff target_object rests cleanly on destination and is not held."""
         if target_object not in self.scene_objects or destination not in self.scene_objects:
+            return False
+        if target_object == destination:
             return False
         if self.is_object_grasped(target_object):
             return False
         cube_pos, _ = self.get_object_pose(target_object)
         dest_pos, _ = self.get_object_pose(destination)
+        speed = float(np.linalg.norm(self.get_object_linvel(target_object)))
+
+        if self.is_object_movable(destination):
+            if destination not in ALLOWED_TARGET_OBJECTS:
+                return False
+            if self.is_object_grasped(destination):
+                return False
+            xy_dist = float(np.linalg.norm(cube_pos[:2] - dest_pos[:2]))
+            dest_speed = float(np.linalg.norm(self.get_object_linvel(destination)))
+            return (
+                xy_dist < STACK_CONTAINMENT_TOL_XY
+                and float(cube_pos[2]) > float(dest_pos[2]) + STACK_MIN_Z_DELTA
+                and speed < 0.05
+                and dest_speed < 0.05
+            )
+
         dest_bbox = self.object_bboxes[destination]
         dest_top_z = float(dest_pos[2]) + 0.5 * float(dest_bbox[2])
         dx = abs(float(cube_pos[0] - dest_pos[0]))
         dy = abs(float(cube_pos[1] - dest_pos[1]))
-        speed = float(np.linalg.norm(self.get_object_linvel(target_object)))
         return (
             dx <= BIN_CONTAINMENT_TOL_XY
             and dy <= BIN_CONTAINMENT_TOL_XY
