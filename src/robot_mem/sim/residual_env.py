@@ -83,6 +83,9 @@ _OBS_CLIP_LOW = -10.0
 _OBS_CLIP_HIGH = 10.0
 _FORCE_NORM_SCALE = 120.0
 _ZERO_PUSH_GUARD_NORM = 1e-3
+_BLOCKED_OVERHANG_MIN_Z = 0.005
+_BLOCKED_OVERHANG_MAX_GAP_Z = 0.30
+_MAX_CAMERA_DIM = 4096
 _MAX_SCAN_DEPTH = 16
 _MAX_SCAN_NODES = 512
 
@@ -219,7 +222,10 @@ def _scan_forbidden_keys(
 
 def _validate_box_action(action: np.ndarray | Sequence[float]) -> np.ndarray:
     """Validate and clip a raw 6-D residual Box action vector fail-closed."""
-    if isinstance(action, (str, bytes, bytearray, Mapping, bool, np.bool_)) or action is None:
+    if (
+        isinstance(action, (str, bytes, bytearray, memoryview, Mapping, bool, np.bool_))
+        or action is None
+    ):
         raise ValueError(
             f"Residual action must be a 1-D sequence or ndarray of length {RESIDUAL_ACTION_DIM}, "
             f"got {type(action).__name__}"
@@ -262,24 +268,65 @@ def _find_blocking_object(
 ) -> str | None:
     """Return the first object name blocking ``state.goal.target_object`` from above."""
     target_name = state.goal.target_object
-    objects_sg = scene_graph.get("objects", {})
-    if not isinstance(objects_sg, Mapping):
-        return None
-    target_node = objects_sg.get(target_name)
-    if not isinstance(target_node, Mapping):
-        return None
-    relations = target_node.get("relations", [])
-    if not isinstance(relations, (list, tuple)):
+    destination = state.goal.destination
+    held_name = state.robot.holding
+
+    target_obj = state.objects.get(target_name)
+    if target_obj is not None and (target_obj.in_gripper or held_name == target_name):
         return None
 
-    for rel in relations:
-        if isinstance(rel, str) and rel.startswith("blocked_top_by(") and rel.endswith(")"):
-            cand = rel[len("blocked_top_by(") : -1]
-            if not movable_only:
-                return cand
-            cand_obj = state.objects.get(cand)
-            if cand_obj is not None and cand_obj.movable:
-                return cand
+    objects_sg = scene_graph.get("objects", {})
+    target_node = objects_sg.get(target_name) if isinstance(objects_sg, Mapping) else None
+    relations = target_node.get("relations", []) if isinstance(target_node, Mapping) else None
+    if isinstance(relations, (list, tuple)):
+        for rel in relations:
+            if isinstance(rel, str) and rel.startswith("blocked_top_by(") and rel.endswith(")"):
+                cand = rel[len("blocked_top_by(") : -1]
+                if cand == target_name or cand == destination or cand == held_name:
+                    continue
+                cand_obj = state.objects.get(cand)
+                if cand_obj is not None and cand_obj.in_gripper:
+                    continue
+                if not movable_only:
+                    return cand
+                if cand_obj is not None and cand_obj.movable:
+                    return cand
+
+    # Geometric XY-footprint + vertical-overhang fallback when scene_graph lacks
+    # blocked_top_by(...) (e.g., straddling arch obstacles whose legs touch the table).
+    if target_obj is None:
+        return None
+
+    target_hx = float(target_obj.bbox_xyz[0]) * 0.5
+    target_hy = float(target_obj.bbox_xyz[1]) * 0.5
+    target_hz = float(target_obj.bbox_xyz[2]) * 0.5
+    target_z_max = float(target_obj.pos_xyz[2]) + target_hz
+
+    for cand in sorted(state.objects.keys()):
+        if cand == target_name or cand == destination or cand == held_name:
+            continue
+        cand_obj = state.objects[cand]
+        if cand_obj.in_gripper:
+            continue
+        if movable_only and not cand_obj.movable:
+            continue
+
+        cand_hx = float(cand_obj.bbox_xyz[0]) * 0.5
+        cand_hy = float(cand_obj.bbox_xyz[1]) * 0.5
+        cand_hz = float(cand_obj.bbox_xyz[2]) * 0.5
+        dx = abs(float(target_obj.pos_xyz[0]) - float(cand_obj.pos_xyz[0]))
+        dy = abs(float(target_obj.pos_xyz[1]) - float(cand_obj.pos_xyz[1]))
+        if dx > (target_hx + cand_hx) or dy > (target_hy + cand_hy):
+            continue
+
+        cand_z_min = float(cand_obj.pos_xyz[2]) - cand_hz
+        cand_z_max = float(cand_obj.pos_xyz[2]) + cand_hz
+        if (
+            cand_z_max > (target_z_max + _BLOCKED_OVERHANG_MIN_Z)
+            and (cand_z_min - target_z_max) <= _BLOCKED_OVERHANG_MAX_GAP_Z
+        ):
+            return cand
+
     return None
 
 
@@ -353,7 +400,12 @@ def extract_residual_obs(
             blocker_pos = np.asarray(rel_blocker.pos_xyz, dtype=np.float64)
             obs[19:22] = blocker_pos - target_pos
 
-    obs[22] = min(max(step_idx, 0) / max(1, max_s), 1.0)
+    denom = max(1, max_s)
+    clamped_step = min(max(step_idx, 0), denom)
+    try:
+        obs[22] = float(clamped_step / denom)
+    except OverflowError:
+        obs[22] = float((clamped_step * 1_000_000_000) // denom) / 1_000_000_000.0
 
     if isinstance(last_verifier_signal, str):
         sig_idx = _VERIFIER_SIGNAL_INDEX.get(last_verifier_signal)
@@ -545,6 +597,11 @@ def apply_residual_to_skill_call(
                 PARAM_BOUNDS["dy"][1],
                 field_name="dy",
             )
+            if math.hypot(new_dx, new_dy) < _ZERO_PUSH_GUARD_NORM:
+                raise ValueError(
+                    f"PushAsideCall vector norm must be >= {_ZERO_PUSH_GUARD_NORM}, "
+                    f"got ({new_dx}, {new_dy})"
+                )
         new_speed = _clamp_finite(
             parsed_base.speed_scale + deltas.get("speed_scale", 0.0),
             SPEED_BOUNDS["push_aside"][0],
@@ -687,8 +744,12 @@ class ResidualSkillEnv(gymnasium.Env[np.ndarray, np.ndarray]):
 
         self._camera_height = _validate_non_bool_int(camera_height, field_name="camera_height")
         self._camera_width = _validate_non_bool_int(camera_width, field_name="camera_width")
-        if self._camera_height < 1 or self._camera_width < 1:
-            raise ValueError("camera_height and camera_width must be >= 1")
+        if not (1 <= self._camera_height <= _MAX_CAMERA_DIM) or not (
+            1 <= self._camera_width <= _MAX_CAMERA_DIM
+        ):
+            raise ValueError(
+                f"camera_height and camera_width must be in [1, {_MAX_CAMERA_DIM}]"
+            )
 
         if render_mode not in (None, "rgb_array"):
             raise ValueError(
@@ -707,7 +768,11 @@ class ResidualSkillEnv(gymnasium.Env[np.ndarray, np.ndarray]):
         self._fixed_perturbation: PerturbationConfig | None = perturbation
 
         if scenarios is not None:
-            if isinstance(scenarios, (str, bytes)) or len(scenarios) == 0:
+            if (
+                not isinstance(scenarios, Sequence)
+                or isinstance(scenarios, (str, bytes, bytearray, memoryview))
+                or len(scenarios) == 0
+            ):
                 raise ValueError("scenarios must be a non-empty sequence of ScenarioName strings")
             validated_scenarios: list[ScenarioName] = []
             for sc in scenarios:

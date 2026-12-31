@@ -261,6 +261,58 @@ class TestExtractResidualObs:
         np.testing.assert_allclose(obs[6:12], np.zeros(6), atol=1e-6)
         np.testing.assert_allclose(obs[15:22], np.zeros(7), atol=1e-6)
 
+    def test_large_step_index_and_max_steps_no_overflow(self) -> None:
+        state = _make_scene_state()
+        obs = extract_residual_obs(state, step_index=10**400, max_steps=8)
+        assert obs[22] == pytest.approx(1.0)
+        assert np.all(np.isfinite(obs))
+
+        obs_huge_max = extract_residual_obs(state, step_index=10**400, max_steps=2 * 10**400)
+        assert obs_huge_max[22] == pytest.approx(0.5)
+        assert np.all(np.isfinite(obs_huge_max))
+
+        obs_neg = extract_residual_obs(state, step_index=-5, max_steps=8)
+        assert obs_neg[22] == pytest.approx(0.0)
+
+    def test_straddling_arch_overhang_fallback_and_skip_rules(self) -> None:
+        # Mimics real blocking_obstacle geometry where arch z_min <= cube z_max so
+        # scene_graph emits near(obstacle) without blocked_top_by(obstacle).
+        arch_state = _make_scene_state(
+            include_obstacle=True,
+            target_pos=(0.0367, -0.0748, 0.8219),
+            obstacle_pos=(0.0367, -0.0748, 0.8399),
+            obstacle_movable=True,
+        )
+        sg = build_scene_graph(arch_state)
+        assert all(
+            not r.startswith("blocked_top_by(")
+            for r in sg["objects"]["red_cube"]["relations"]
+        )
+        obs = extract_residual_obs(arch_state, sg)
+        assert obs[18] == pytest.approx(1.0)
+        nom = nominal_skill_for_state(arch_state, sg)
+        assert isinstance(nom, PushAsideCall)
+        assert nom.target == "obstacle"
+
+        # Immovable overhanging obstacle still sets obs[18]=1.0 but nominal skips push
+        immovable_arch = _make_scene_state(
+            include_obstacle=True,
+            target_pos=(0.0367, -0.0748, 0.8219),
+            obstacle_pos=(0.0367, -0.0748, 0.8399),
+            obstacle_movable=False,
+        )
+        assert extract_residual_obs(immovable_arch)[18] == pytest.approx(1.0)
+        assert isinstance(nominal_skill_for_state(immovable_arch), GraspCall)
+
+        # Held obstacle is skipped
+        held_arch = _make_scene_state(
+            holding="obstacle",
+            target_pos=(0.0367, -0.0748, 0.8219),
+            include_obstacle=True,
+            obstacle_pos=(0.0367, -0.0748, 0.8399),
+        )
+        assert extract_residual_obs(held_arch)[18] == pytest.approx(0.0)
+
 
 class TestActionAndResidualHelpers:
     def test_action_to_param_deltas_scaling_clipping_and_filtering(self) -> None:
@@ -311,6 +363,9 @@ class TestActionAndResidualHelpers:
             np.zeros((2, 3), dtype=np.float32),
             [10**400, 0.0, 0.0, 0.0, 0.0, 0.0],
             "not_an_action",
+            b"123456",
+            bytearray(b"123456"),
+            memoryview(b"123456"),
         ],
     )
     def test_action_to_param_deltas_rejects_invalid_inputs(self, bad_action: object) -> None:
@@ -378,6 +433,18 @@ class TestActionAndResidualHelpers:
         moved = apply_residual_to_skill_call(base_move, np.array([1.0, -1.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float32))
         assert isinstance(moved, MoveToCall)
         assert moved.speed_scale == pytest.approx(0.15)
+
+        # PushAside: zero/near-zero base vector still rejected even when safety_gate=None
+        for zero_dx, zero_dy in ((0.0, 0.0), (1e-4, 0.0)):
+            zero_push = PushAsideCall(target="obstacle", dx=zero_dx, dy=zero_dy, speed_scale=0.4)
+            with pytest.raises(ValueError, match="PushAsideCall"):
+                apply_residual_to_skill_call(zero_push, {}, safety_gate=None)
+            with pytest.raises(ValueError, match="PushAsideCall"):
+                apply_residual_to_skill_call(
+                    zero_push,
+                    np.zeros(RESIDUAL_ACTION_DIM, dtype=np.float32),
+                    safety_gate=None,
+                )
 
     @pytest.mark.parametrize(
         "bad_residual",
@@ -585,6 +652,7 @@ class TestResidualSkillEnvIntegration:
                 np.array([0, np.inf, 0, 0, 0, 0], dtype=np.float32),
                 np.array([True, False, False, False, False, False], dtype=np.bool_),
                 [True, 0.0, 0.0, 0.0, 0.0, 0.0],
+                memoryview(b"123456"),
                 np.zeros((4,), dtype=np.float32),
             ):
                 with pytest.raises(ValueError):
@@ -659,5 +727,84 @@ class TestResidualSkillEnvIntegration:
             pred_action, _ = sac.predict(obs_eval, deterministic=True)
             assert pred_action.shape == (RESIDUAL_ACTION_DIM,)
             assert np.all(np.isfinite(pred_action))
+        finally:
+            env.close()
+
+    def test_init_rejects_invalid_scenarios_and_camera_bounds(self) -> None:
+        for bad_scenarios in (
+            123,
+            {"clean"},
+            {"clean": 1},
+            "clean",
+            b"clean",
+            bytearray(b"clean"),
+            memoryview(b"clean"),
+            [],
+            (),
+        ):
+            with pytest.raises(ValueError):
+                ResidualSkillEnv(scenarios=bad_scenarios)  # type: ignore[arg-type]
+
+        for bad_h, bad_w in (
+            (0, 160),
+            (120, 0),
+            (-1, 160),
+            (4097, 160),
+            (120, 4097),
+            (True, 160),
+            (120, 160.5),
+        ):
+            with pytest.raises(ValueError):
+                ResidualSkillEnv(camera_height=bad_h, camera_width=bad_w)  # type: ignore[arg-type]
+
+        env_max = ResidualSkillEnv(camera_height=4096, camera_width=4096)
+        env_max.close()
+
+    def test_blocking_obstacle_real_env_push_grasp_place_solves(self) -> None:
+        env = ResidualSkillEnv(
+            scenario="blocking_obstacle",
+            max_steps=6,
+            camera_height=64,
+            camera_width=64,
+        )
+        try:
+            obs0, info0 = env.reset(seed=0)
+            assert info0["scenario"] == "blocking_obstacle"
+            assert obs0[18] == pytest.approx(1.0)
+            assert env._state is not None
+            nom0 = nominal_skill_for_state(env._state, env._scene_graph)
+            assert isinstance(nom0, PushAsideCall)
+            assert nom0.target == "obstacle"
+
+            # Step 1: push_aside with residual push_dx_delta to clear gripper finger span
+            push_dx_action = -0.8 if nom0.dx < 0.0 else 0.8
+            obs1, _, term1, trunc1, info1 = env.step(
+                np.array([0.0, 0.0, 0.0, push_dx_action, 0.0, 0.0], dtype=np.float32)
+            )
+            assert info1["skill_name"] == "push_aside"
+            assert term1 is False
+            assert trunc1 is False
+            assert obs1[18] == pytest.approx(0.0)
+            assert isinstance(nominal_skill_for_state(env._state, env._scene_graph), GraspCall)
+
+            # Step 2: grasp target cube
+            obs2, _, term2, trunc2, info2 = env.step(
+                np.zeros(RESIDUAL_ACTION_DIM, dtype=np.float32)
+            )
+            assert info2["skill_name"] == "grasp"
+            assert term2 is False
+            assert trunc2 is False
+            assert obs2[4] == pytest.approx(1.0)
+            assert isinstance(nominal_skill_for_state(env._state, env._scene_graph), PlaceCall)
+
+            # Step 3: place target cube inside bin -> task_success=True
+            obs3, _, term3, trunc3, info3 = env.step(
+                np.zeros(RESIDUAL_ACTION_DIM, dtype=np.float32)
+            )
+            assert info3["skill_name"] == "place"
+            assert term3 is True
+            assert trunc3 is False
+            assert info3["task_success"] is True
+            assert obs3[18] == pytest.approx(0.0)
         finally:
             env.close()
