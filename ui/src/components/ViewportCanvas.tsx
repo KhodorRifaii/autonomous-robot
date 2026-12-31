@@ -218,7 +218,7 @@ function ProceduralSimCanvas({ state }: { state: StateResponse }) {
           <line x1="42" y1="-14" x2="54" y2="14" stroke="#F59E0B" strokeOpacity="0.45" />
           <text
             x="0"
-            y="27"
+            y="-20"
             textAnchor="middle"
             fill="#FBBF24"
             fontSize="9.5"

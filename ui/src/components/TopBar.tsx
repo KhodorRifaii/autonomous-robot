@@ -117,7 +117,7 @@ export function TopBar({
                 type="button"
                 aria-current={isActive ? "page" : undefined}
                 onClick={() => onSelectView(item.id)}
-                className={`flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded border px-3 py-2 text-xs font-medium transition-colors sm:min-h-[36px] sm:flex-none sm:py-1.5 ${
+                className={`flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded border px-2 py-2 text-[11px] font-medium transition-colors sm:min-h-[36px] sm:flex-none sm:px-3 sm:py-1.5 sm:text-xs ${
                   isActive
                     ? "border-[#22D3EE]/60 bg-[#161D2A] text-[#E6ECF5]"
                     : "border-transparent bg-transparent text-[#A3B1C6] hover:border-[#1E2633] hover:bg-[#111620] hover:text-[#E6ECF5]"

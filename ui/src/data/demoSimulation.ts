@@ -23,6 +23,7 @@ export const COMMAND_PRESETS: ReadonlyArray<{
   instruction: string;
   target: TargetObjectName;
   destination: DestinationName;
+  scenario?: ScenarioName;
 }> = [
   {
     label: "Red Cube → Bin",
@@ -35,18 +36,21 @@ export const COMMAND_PRESETS: ReadonlyArray<{
     instruction: "Pick up the blue cube and move it to the sort zone",
     target: "blue_cube",
     destination: "sort_zone",
+    scenario: "multi_object_clutter",
   },
   {
     label: "Green Cube → Bin",
     instruction: "Grasp the green cube and deposit it inside the bin",
     target: "green_cube",
     destination: "bin",
+    scenario: "multi_object_clutter",
   },
   {
     label: "Clear Obstacle → Red Cube",
     instruction: "Clear the blocking arch obstacle then place the red cube in the bin",
     target: "red_cube",
     destination: "bin",
+    scenario: "blocking_obstacle",
   },
 ];
 
@@ -152,40 +156,42 @@ export function deriveSceneGraph(
   for (const [key, obj] of Object.entries(sceneState.objects)) {
     const relations: string[] = [];
     if (obj.in_gripper) {
-      relations.push("in_gripper");
-    } else if (obj.contact_with.includes("table")) {
-      relations.push("on:table");
-    }
-
-    if (key === "obstacle" && target && !target.in_gripper) {
-      const dist = Math.hypot(
-        obj.pos_xyz[0] - target.pos_xyz[0],
-        obj.pos_xyz[1] - target.pos_xyz[1],
-      );
-      if (dist < 0.11) {
-        relations.push(`blocking:${targetObject}`);
-      } else {
-        relations.push("cleared:workspace");
+      relations.push(`holding(${key})`);
+    } else {
+      if (obj.contact_with.includes("table") || !obj.movable) {
+        relations.push("on(table)");
       }
-    }
 
-    if (key === targetObject && dest) {
-      const distToDest = Math.hypot(
-        obj.pos_xyz[0] - dest.pos_xyz[0],
-        obj.pos_xyz[1] - dest.pos_xyz[1],
-      );
-      if (distToDest < 0.075 && !obj.in_gripper) {
-        relations.push(`inside:${destination}`);
+      if (key === "obstacle" && target && !target.in_gripper) {
+        const dist = Math.hypot(
+          obj.pos_xyz[0] - target.pos_xyz[0],
+          obj.pos_xyz[1] - target.pos_xyz[1],
+        );
+        if (dist < 0.11) {
+          relations.push(`near(${targetObject})`);
+        } else {
+          relations.push("cleared(workspace)");
+        }
       }
-    }
 
-    if (key === targetObject && obstacle) {
-      const distToObs = Math.hypot(
-        obj.pos_xyz[0] - obstacle.pos_xyz[0],
-        obj.pos_xyz[1] - obstacle.pos_xyz[1],
-      );
-      if (distToObs < 0.11 && !obj.in_gripper) {
-        relations.push("occluded_by:obstacle");
+      if (key === targetObject && dest) {
+        const distToDest = Math.hypot(
+          obj.pos_xyz[0] - dest.pos_xyz[0],
+          obj.pos_xyz[1] - dest.pos_xyz[1],
+        );
+        if (distToDest < 0.075) {
+          relations.push(`in(${destination})`);
+        }
+      }
+
+      if (key === targetObject && obstacle) {
+        const distToObs = Math.hypot(
+          obj.pos_xyz[0] - obstacle.pos_xyz[0],
+          obj.pos_xyz[1] - obstacle.pos_xyz[1],
+        );
+        if (distToObs < 0.11) {
+          relations.push("blocked_top_by(obstacle)");
+        }
       }
     }
 
@@ -201,7 +207,10 @@ export function deriveSceneGraph(
   return {
     scene_id: sceneState.scene_id,
     step: sceneState.step,
-    goal: sceneState.goal.instruction,
+    goal: {
+      ...sceneState.goal,
+      destination_xyz: [...sceneState.goal.destination_xyz] as Vec3,
+    },
     objects: graphObjects,
     robot: {
       ee_xyz: [...sceneState.robot.ee_xyz] as Vec3,
@@ -379,7 +388,10 @@ function getFailureTemplate(
           patch_id: `patch_${scenario}_clear_obs`,
           patch_type: "symbolic_prefix_and_param",
           param_delta: { approach_z_offset: 0.045, clearance_margin_m: 0.09 },
-          symbolic_prefix: ["move_obstacle_aside(obstacle)", `re_localize(${target})`],
+          symbolic_prefix: [
+            { skill: "push_aside", target: "obstacle", dx: 0.14, dy: 0 },
+            { skill: "grasp", target, approach: "top_down" },
+          ],
         },
       };
     case "slippery_grasp":
@@ -394,7 +406,7 @@ function getFailureTemplate(
           patch_id: "patch_slippery_grip_boost",
           patch_type: "param_delta",
           param_delta: { grip_force_scale: 1.35, lift_speed_scale: 0.55, settle_steps: 14 },
-          symbolic_prefix: [`re_center_grasp(${target})`],
+          symbolic_prefix: [{ skill: "grasp", target, z_offset: -0.005, speed_scale: 0.35 }],
         },
       };
     case "mid_reach_nudge":
@@ -409,7 +421,10 @@ function getFailureTemplate(
           patch_id: "patch_nudge_visual_resync",
           patch_type: "symbolic_prefix_and_param",
           param_delta: { pregrasp_resync_hz: 4, approach_speed_scale: 0.72 },
-          symbolic_prefix: [`refresh_scene_graph(${target})`],
+          symbolic_prefix: [
+            { skill: "move_to", target_xyz: [0.0, 0.0, 0.96], speed_scale: 0.45 },
+            { skill: "grasp", target },
+          ],
         },
       };
     case "swapped_layout":
@@ -424,7 +439,7 @@ function getFailureTemplate(
           patch_id: "patch_swapped_bin_grounding",
           patch_type: "param_delta",
           param_delta: { use_live_dest_xyz: true, release_z_margin: 0.03 },
-          symbolic_prefix: ["query_destination_pose(bin)"],
+          symbolic_prefix: [{ skill: "place", destination: "bin", release_height: 0.04 }],
         },
       };
     default:

@@ -69,10 +69,15 @@ export function useStudioController() {
   // Demo-mode local memory bank (starts empty before Trial 1 failure so empty state is real)
   const demoMemoryRef = useRef<MemoryItem[]>([]);
   const demoTimersRef = useRef<number[]>([]);
+  const modeRef = useRef<ConnectionMode>(mode);
   const wsRef = useRef<WebSocket | null>(null);
   const wsRetryRef = useRef<number>(0);
   const wsReconnectTimerRef = useRef<number | null>(null);
   const unmountedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    modeRef.current = mode;
+  }, [mode]);
 
   const clearDemoTimers = useCallback(() => {
     for (const id of demoTimersRef.current) {
@@ -134,7 +139,13 @@ export function useStudioController() {
 
   const connectWebSocket = useCallback(() => {
     if (unmountedRef.current) return;
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) return;
+    if (
+      wsRef.current &&
+      (wsRef.current.readyState === WebSocket.OPEN ||
+        wsRef.current.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
 
     setWsStatus(wsRetryRef.current === 0 ? "connecting" : "reconnecting");
     let socket: WebSocket;
@@ -151,6 +162,7 @@ export function useStudioController() {
       if (unmountedRef.current) return;
       wsRetryRef.current = 0;
       setWsStatus("connected");
+      modeRef.current = "live";
       setMode("live");
       setStatusMessage("Connected to live FastAPI telemetry stream.");
     };
@@ -201,8 +213,12 @@ export function useStudioController() {
       wsRetryRef.current = Math.min(attempt + 1, 5);
       const delayMs = Math.min(1000 * 2 ** attempt, 15000);
       setWsStatus("reconnecting");
+      if (wsReconnectTimerRef.current !== null) {
+        window.clearTimeout(wsReconnectTimerRef.current);
+      }
       wsReconnectTimerRef.current = window.setTimeout(() => {
-        if (!unmountedRef.current && mode === "live") {
+        wsReconnectTimerRef.current = null;
+        if (!unmountedRef.current && modeRef.current === "live") {
           connectWebSocket();
         }
       }, delayMs);
@@ -211,7 +227,7 @@ export function useStudioController() {
     socket.onerror = () => {
       // onclose handles reconnect backoff cleanly
     };
-  }, [mode]);
+  }, []);
 
   // Initial backend probe on mount
   useEffect(() => {
@@ -223,6 +239,7 @@ export function useStudioController() {
         const healthData = await studioApi.health(ac.signal);
         if (unmountedRef.current) return;
         setHealth(healthData);
+        modeRef.current = "live";
         setMode("live");
         setBusy(healthData.busy);
 
@@ -247,6 +264,7 @@ export function useStudioController() {
         connectWebSocket();
       } catch {
         if (unmountedRef.current || ac.signal.aborted) return;
+        modeRef.current = "demo";
         setMode("demo");
         setWsStatus("disconnected");
         setStudioState(createDemoState({ scenario: "blocking_obstacle", arm: "arm2" }));
@@ -295,8 +313,13 @@ export function useStudioController() {
       const nextScenario = overrides?.scenario ?? studioState.scenario;
       const nextArm = overrides?.arm ?? studioState.arm;
       const nextCamera = overrides?.camera ?? studioState.camera;
-      const nextTarget = overrides?.target_object ?? studioState.target_object;
-      const nextDest = overrides?.destination ?? studioState.destination;
+      const isSingleObjectScenario = nextScenario !== "multi_object_clutter";
+      const nextTarget = isSingleObjectScenario
+        ? "red_cube"
+        : (overrides?.target_object ?? studioState.target_object);
+      const nextDest = isSingleObjectScenario
+        ? "bin"
+        : (overrides?.destination ?? studioState.destination);
       const nextSeed = overrides?.seed ?? studioState.seed;
 
       if (mode === "live") {
@@ -643,7 +666,8 @@ export function useStudioController() {
     }
 
     setStatusMessage("Demo Replay: Recomputing 4-arm ablation summary…");
-    window.setTimeout(() => {
+    const timerId = window.setTimeout(() => {
+      demoTimersRef.current = demoTimersRef.current.filter((id) => id !== timerId);
       if (!unmountedRef.current) {
         setAblation({
           available: true,
@@ -654,6 +678,7 @@ export function useStudioController() {
         setStatusMessage("Demo Replay: 4-arm benchmark summary refreshed.");
       }
     }, 450);
+    demoTimersRef.current.push(timerId);
   }, [ablationRunning, isLocked, mode]);
 
   return {

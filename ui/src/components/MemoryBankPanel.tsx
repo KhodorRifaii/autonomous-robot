@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Database, Loader2, Search, Trash2, Wrench } from "lucide-react";
-import type { MemoryItem } from "../types/studio";
+import { formatSymbolicStep, type MemoryItem } from "../types/studio";
 
 interface MemoryBankPanelProps {
   patches: MemoryItem[];
@@ -193,20 +193,23 @@ export function MemoryBankPanel({
                   ) : null}
 
                   {/* Symbolic prefix */}
-                  {patch.symbolic_prefix.length > 0 ? (
+                  {Array.isArray(patch.symbolic_prefix) && patch.symbolic_prefix.length > 0 ? (
                     <div className="rounded border border-[#1E2633] bg-[#0A0D12] p-2">
                       <div className="text-[10px] font-medium uppercase tracking-wider text-[#8090A8]">
                         Symbolic Prefix
                       </div>
                       <div className="mt-1 flex flex-wrap gap-1.5">
-                        {patch.symbolic_prefix.map((sym) => (
-                          <code
-                            key={sym}
-                            className="font-mono-tech rounded bg-[#161D2A] px-1.5 py-0.5 text-[11px] text-[#34D399]"
-                          >
-                            {sym}
-                          </code>
-                        ))}
+                        {patch.symbolic_prefix.map((sym, symIdx) => {
+                          const label = formatSymbolicStep(sym);
+                          return (
+                            <code
+                              key={`${symIdx}-${label}`}
+                              className="font-mono-tech max-w-full break-all rounded bg-[#161D2A] px-1.5 py-0.5 text-[11px] text-[#34D399]"
+                            >
+                              {label}
+                            </code>
+                          );
+                        })}
                       </div>
                     </div>
                   ) : null}

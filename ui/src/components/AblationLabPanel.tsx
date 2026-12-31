@@ -33,7 +33,7 @@ function formatScenarioShort(scenario: string): string {
       .replace("Mid-Reach ", "Mid-Reach\n")
       .replace("Slippery ", "Slippery\n")
       .replace("Swapped ", "Swapped\n")
-      .replace("Multi-Object ", "Clutter")
+      .replace("Multi-Object ", "")
       .trim();
   }
   return scenario;

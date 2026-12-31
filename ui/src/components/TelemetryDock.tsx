@@ -5,11 +5,12 @@ import {
   CheckCircle2,
   Cpu,
   Lock,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   XCircle,
 } from "lucide-react";
-import type { StateResponse, StepRecord } from "../types/studio";
+import { formatSymbolicStep, type StateResponse, type StepRecord } from "../types/studio";
 
 interface TelemetryDockProps {
   state: StateResponse;
@@ -177,13 +178,19 @@ export function TelemetryDock({ state }: TelemetryDockProps) {
               </div>
               <div className="mt-1.5 flex flex-wrap gap-1">
                 {node.relations.length > 0 ? (
-                  node.relations.map((rel) => {
+                  node.relations.map((rel, relIdx) => {
                     const isWarning =
-                      rel.startsWith("blocking") || rel.startsWith("occluded");
-                    const isGood = rel.startsWith("inside") || rel === "in_gripper";
+                      rel.startsWith("blocked_top_by(") ||
+                      rel.startsWith("blocking") ||
+                      rel.startsWith("occluded");
+                    const isGood =
+                      rel.startsWith("in(") ||
+                      rel.startsWith("holding(") ||
+                      rel.startsWith("inside") ||
+                      rel === "in_gripper";
                     return (
                       <span
-                        key={rel}
+                        key={`${relIdx}-${rel}`}
                         className={`font-mono-tech rounded px-1.5 py-0.5 text-[10px] ${
                           isWarning
                             ? "border border-[#F59E0B]/40 bg-[#F59E0B]/12 text-[#FBBF24]"
@@ -237,9 +244,9 @@ export function TelemetryDock({ state }: TelemetryDockProps) {
           </div>
         ) : (
           <ol className="flex flex-col gap-2">
-            {steps.map((step) => (
+            {steps.map((step, stepIdx) => (
               <li
-                key={`${step.step_index}-${step.verifier_signal}`}
+                key={`${step.step_index}-${step.verifier_signal}-${stepIdx}`}
                 className="rounded border border-[#1E2633] bg-[#0A0D12] p-2.5"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -282,6 +289,33 @@ export function TelemetryDock({ state }: TelemetryDockProps) {
                   </div>
                 </div>
 
+                {/* Inline SafetyGate Rejection / Abort Detail */}
+                {step.safety_error ? (
+                  <div className="mt-2 rounded border border-[#EF4444]/45 bg-[#EF4444]/10 p-2">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <ShieldAlert
+                        className="h-3.5 w-3.5 shrink-0 text-[#F87171]"
+                        aria-hidden="true"
+                      />
+                      <span className="font-mono-tech font-semibold text-[#F87171]">
+                        {typeof step.safety_error === "string"
+                          ? "SAFETY_ERROR"
+                          : step.safety_error.code}
+                      </span>
+                      {typeof step.safety_error === "object" && step.safety_error.field ? (
+                        <span className="font-mono-tech rounded border border-[#EF4444]/30 bg-[#0A0D12] px-1.5 py-0.5 text-[10px] text-[#FCA5A5]">
+                          {step.safety_error.field}
+                        </span>
+                      ) : null}
+                    </div>
+                    <p className="mt-1 break-words text-xs leading-relaxed text-[#FECACA]">
+                      {typeof step.safety_error === "string"
+                        ? step.safety_error
+                        : step.safety_error.message}
+                    </p>
+                  </div>
+                ) : null}
+
                 {/* Inline FailureDiagnostician Root-Cause Block */}
                 {step.diagnosis ? (
                   <div className="mt-2 rounded border border-[#F59E0B]/40 bg-[#F59E0B]/8 p-2">
@@ -297,16 +331,20 @@ export function TelemetryDock({ state }: TelemetryDockProps) {
                     <p className="mt-1 text-xs leading-relaxed text-[#E6ECF5]">
                       {step.diagnosis.root_cause}
                     </p>
-                    {step.diagnosis.symbolic_prefix.length > 0 ? (
+                    {Array.isArray(step.diagnosis.symbolic_prefix) &&
+                    step.diagnosis.symbolic_prefix.length > 0 ? (
                       <div className="mt-1.5 flex flex-wrap gap-1">
-                        {step.diagnosis.symbolic_prefix.map((cmd) => (
-                          <span
-                            key={cmd}
-                            className="font-mono-tech rounded border border-[#22D3EE]/35 bg-[#0A0D12] px-1.5 py-0.5 text-[10px] text-[#22D3EE]"
-                          >
-                            + {cmd}
-                          </span>
-                        ))}
+                        {step.diagnosis.symbolic_prefix.map((cmd, cmdIdx) => {
+                          const label = formatSymbolicStep(cmd);
+                          return (
+                            <span
+                              key={`${cmdIdx}-${label}`}
+                              className="font-mono-tech max-w-full break-all rounded border border-[#22D3EE]/35 bg-[#0A0D12] px-1.5 py-0.5 text-[10px] text-[#22D3EE]"
+                            >
+                              + {label}
+                            </span>
+                          );
+                        })}
                       </div>
                     ) : null}
                   </div>

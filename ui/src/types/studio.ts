@@ -80,7 +80,7 @@ export interface SceneGraphObject {
 export interface SceneGraph {
   scene_id: string;
   step: number;
-  goal: string;
+  goal: GoalState | string;
   objects: Record<string, SceneGraphObject>;
   robot: {
     ee_xyz: Vec3;
@@ -99,6 +99,45 @@ export interface SafetyTelemetry {
   zero_raw_torque_locked: true;
 }
 
+export type SymbolicPrefixEntry = Record<string, unknown> | string;
+
+export function formatSymbolicStep(entry: SymbolicPrefixEntry): string {
+  if (typeof entry === "string") return entry;
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    return String(entry ?? "");
+  }
+  const skillName =
+    typeof entry.skill === "string"
+      ? entry.skill
+      : typeof entry.name === "string"
+        ? entry.name
+        : null;
+  const params = Object.entries(entry)
+    .filter(([k]) => k !== "skill" && k !== "name")
+    .map(([k, v]) => {
+      const formatted =
+        Array.isArray(v) || (v !== null && typeof v === "object")
+          ? JSON.stringify(v)
+          : String(v);
+      return k === "target" || k === "destination" ? formatted : `${k}=${formatted}`;
+    });
+  if (skillName) {
+    return params.length > 0 ? `${skillName}(${params.join(", ")})` : skillName;
+  }
+  try {
+    return JSON.stringify(entry);
+  } catch {
+    return "[symbolic_step]";
+  }
+}
+
+export interface SafetyErrorPayload {
+  code: string;
+  message: string;
+  field?: string | null;
+  bounds?: Record<string, number[]> | null;
+}
+
 export interface DiagnosisRecord {
   failure_stage: string;
   root_cause: string;
@@ -106,7 +145,7 @@ export interface DiagnosisRecord {
   patch_id: string;
   patch_type: string;
   param_delta: Record<string, number | string | boolean>;
-  symbolic_prefix: string[];
+  symbolic_prefix: SymbolicPrefixEntry[];
 }
 
 export interface StepRecord {
@@ -118,7 +157,7 @@ export interface StepRecord {
   steps_taken: number;
   duration_ms: number;
   task_success: boolean;
-  safety_error: string | null;
+  safety_error: SafetyErrorPayload | string | null;
   provider_meta: Record<string, unknown> | null;
   residual_applied: boolean;
   diagnosis: DiagnosisRecord | null;
@@ -133,7 +172,7 @@ export interface MemoryItem {
   patch_id: string;
   patch_type: string;
   param_delta: Record<string, number | string | boolean>;
-  symbolic_prefix: string[];
+  symbolic_prefix: SymbolicPrefixEntry[];
   uses: number;
   success_rate_on_reuse: number;
   updated_at: string;

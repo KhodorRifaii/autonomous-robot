@@ -143,11 +143,14 @@ export function MissionStage({
                 disabled={isLocked}
                 onClick={() => {
                   setInstruction(preset.instruction);
+                  const presetScenario = preset.scenario;
                   if (
+                    (presetScenario && presetScenario !== state.scenario) ||
                     preset.target !== state.target_object ||
                     preset.destination !== state.destination
                   ) {
                     onResetScene({
+                      ...(presetScenario ? { scenario: presetScenario } : {}),
                       target_object: preset.target,
                       destination: preset.destination,
                     });
@@ -209,7 +212,14 @@ export function MissionStage({
               name="scenario"
               disabled={isLocked}
               value={state.scenario}
-              onChange={(e) => onResetScene({ scenario: e.target.value as ScenarioName })}
+              onChange={(e) => {
+                const nextScenario = e.target.value as ScenarioName;
+                onResetScene(
+                  nextScenario !== "multi_object_clutter"
+                    ? { scenario: nextScenario, target_object: "red_cube", destination: "bin" }
+                    : { scenario: nextScenario },
+                );
+              }}
               className="min-h-[40px] w-full rounded border border-[#5A6D8A] bg-[#0A0D12] px-2.5 py-1.5 text-xs text-[#E6ECF5] disabled:cursor-not-allowed disabled:opacity-50"
             >
               {ALL_SCENARIOS.map((sc) => (
