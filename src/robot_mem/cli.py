@@ -46,7 +46,9 @@ PHASE2_DEFAULT_SCENARIOS: tuple[ScenarioName, ...] = (
     "slippery_grasp",
     "swapped_layout",
 )
-_ALL_SCENARIOS: frozenset[str] = frozenset({"clean", *PHASE2_DEFAULT_SCENARIOS})
+_ALL_SCENARIOS: frozenset[str] = frozenset(
+    {"clean", "multi_object_clutter", *PHASE2_DEFAULT_SCENARIOS}
+)
 
 
 def _check_parent_chain_no_unsafe_symlinks(parent: Path) -> None:
@@ -110,6 +112,8 @@ def _validate_root_dir(raw_dir: str | Path, *, create: bool) -> Path:
     path = Path(raw)
     if ".." in path.parts:
         raise ValueError("output_dir must not contain parent-directory traversal ('..')")
+    if raw.startswith("-") or not path.name or path.name.startswith("-"):
+        raise ValueError("output_dir must not start with '-' or have a leaf name starting with '-'")
 
     abs_unnormalized = path if path.is_absolute() else (Path.cwd() / path)
     is_darwin = platform.system() == "Darwin"
@@ -578,6 +582,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=_positive_int,
         default=256,
         help="Phase 3: SB3 residual RL training timesteps when --policy-path is omitted (default: 256).",
+    )
+    parser.add_argument(
+        "--train-seed-start",
+        type=_non_negative_int,
+        default=1000,
+        help="Phase 3: starting disjoint seed for residual RL training (default: 1000).",
     )
     parser.add_argument(
         "--rl-algo",
@@ -1131,6 +1141,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     policy_path=args.policy_path,
                     rl_algorithm=args.rl_algo,
                     train_timesteps=int(args.train_timesteps),
+                    train_seed_start=int(args.train_seed_start),
                     rl_device=args.rl_device,
                     plot_dir=plot_root,
                     allow_seed_overlap=False,

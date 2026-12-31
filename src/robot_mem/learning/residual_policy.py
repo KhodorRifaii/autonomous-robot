@@ -63,9 +63,7 @@ from robot_mem.sim.residual_env import (
     apply_residual_to_skill_call,
     extract_residual_obs,
 )
-from robot_mem.sim.safety import SafetyGate
-from robot_mem.memory.recovery import clamp_recovery_patch
-from robot_mem.memory.schema import RecoveryPatch
+from robot_mem.sim.safety import FORBIDDEN_RAW_KEYS, SafetyGate
 
 DEFAULT_RESIDUAL_SCENARIOS: tuple[ScenarioName, ...] = (
     "blocking_obstacle",
@@ -80,6 +78,7 @@ _MACOS_ALLOWED_SYSTEM_SYMLINKS: frozenset[Path] = frozenset(
 _BARE_TMP_DIRS: frozenset[Path] = frozenset({Path("/tmp"), Path("/private/tmp")})
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_MODEL_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,123}\.zip$")
+_DEVICE_RE = re.compile(r"^(?:auto|cpu|mps|xpu|cuda(?::\d+)?)$")
 _MAX_MANIFEST_BYTES = 1_048_576  # 1 MiB
 _MAX_MODEL_BYTES = 268_435_456  # 256 MiB
 _SUPPORTED_ALGOS: frozenset[str] = frozenset({"ppo", "sac"})
@@ -100,11 +99,15 @@ def _validate_non_bool_int(value: Any, *, field_name: str, minimum: int = 0) -> 
 
 
 def _validate_device(device: Any) -> str:
-    if not isinstance(device, str) or not device.strip():
+    if not isinstance(device, str):
         raise ValueError("device must be a non-empty string (e.g. 'cpu', 'auto', 'cuda')")
-    cleaned = device.strip()
-    if "\x00" in cleaned or any(ch.isspace() for ch in cleaned):
+    if "\n" in device or "\r" in device or "\x00" in device:
         raise ValueError(f"Invalid device string: {device!r}")
+    cleaned = device.strip()
+    if not _DEVICE_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"Invalid device string {device!r}; expected one of auto, cpu, mps, xpu, cuda, or cuda:<index>"
+        )
     return cleaned
 
 
@@ -251,6 +254,8 @@ def _read_regular_file_bytes(
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
     fd = os.open(str(file_path), flags)
     try:
         st = os.fstat(fd)
@@ -771,7 +776,7 @@ class ResidualPolicyAdapter:
         step_index: int = 0,
         max_steps: int = 8,
     ) -> dict[str, float]:
-        """Predict skill-scoped parameter deltas validated/clamped via ``clamp_recovery_patch``."""
+        """Predict signed skill-scoped parameter deltas bounded to ``[-scale, +scale]``."""
         action = self.predict_action(
             state,
             scene_graph,
@@ -782,21 +787,14 @@ class ResidualPolicyAdapter:
         raw_deltas = action_to_param_deltas(action, skill_name=skill_name)
         mapped: dict[str, float] = {}
         for k, v in raw_deltas.items():
-            if skill_name == "place" and k == "speed_scale":
-                mapped["place_speed_scale"] = float(v)
-            else:
-                mapped[k] = float(v)
-
-        clamped_patch = clamp_recovery_patch(
-            RecoveryPatch(
-                patch_id="residual_rl_step",
-                patch_type="param_delta",
-                symbolic_prefix=[],
-                param_delta=mapped,
-                root_cause="Learned M4 residual parameter refinement.",
-            )
-        )
-        return dict(clamped_patch.param_delta)
+            out_key = "place_speed_scale" if (skill_name == "place" and k == "speed_scale") else k
+            if out_key.strip().lower() in FORBIDDEN_RAW_KEYS:
+                raise ValueError(f"Forbidden raw motor key in residual delta: {out_key!r}")
+            val = float(v)
+            if not math.isfinite(val):
+                raise ValueError(f"Non-finite residual delta for {out_key!r}: {val!r}")
+            mapped[out_key] = val
+        return mapped
 
     def refine_skill_call(
         self,

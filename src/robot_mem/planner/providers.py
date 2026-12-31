@@ -782,6 +782,60 @@ class MlxVlmProvider:
         return text, meta
 
 
+_NL_TARGET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bred_cube\b|\bred\b", re.IGNORECASE), "red_cube"),
+    (re.compile(r"\bblue_cube\b|\bblue\b", re.IGNORECASE), "blue_cube"),
+    (re.compile(r"\bgreen_cube\b|\bgreen\b", re.IGNORECASE), "green_cube"),
+)
+_NL_DEST_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"\bsort_zone\b|\bsort\s+zone\b|\bsorting\b|\btray\b", re.IGNORECASE),
+        "sort_zone",
+    ),
+    (re.compile(r"\bbin\b|\bdrop\s+zone\b|\bbasket\b", re.IGNORECASE), "bin"),
+)
+
+
+def parse_nl_goal(instruction: str) -> tuple[str | None, str | None]:
+    """Parse natural-language target object and destination tokens from ``instruction``.
+
+    Returns ``(target_object, destination)`` with ``None`` for unspecified components.
+    """
+    if not isinstance(instruction, str) or not instruction.strip():
+        return (None, None)
+    text = instruction.strip()
+    target: str | None = None
+    for pat, name in _NL_TARGET_PATTERNS:
+        if pat.search(text):
+            target = name
+            break
+    dest: str | None = None
+    for pat, name in _NL_DEST_PATTERNS:
+        if pat.search(text):
+            dest = name
+            break
+    return (target, dest)
+
+
+def _resolve_mock_goal(
+    goal: dict[str, Any],
+    objects: dict[str, Any],
+) -> tuple[str, str]:
+    """Honor explicit goal fields and apply NL instruction overrides when present in ``objects``."""
+    target = str(goal.get("target_object") or "red_cube")
+    destination = str(goal.get("destination") or "bin")
+    instruction = goal.get("instruction")
+    if isinstance(instruction, str) and instruction.strip():
+        nl_target, nl_dest = parse_nl_goal(instruction)
+        if nl_target is not None:
+            node = objects.get(nl_target)
+            if isinstance(node, dict) and node.get("movable", False):
+                target = nl_target
+        if nl_dest is not None and nl_dest in objects:
+            destination = nl_dest
+    return target, destination
+
+
 class MockPlannerProvider:
     """Zero-cost deterministic offline provider over Scene Graph JSON.
 
@@ -840,8 +894,7 @@ class MockPlannerProvider:
         recent_history: Sequence[dict[str, Any]],
         retrieved_patches: Sequence[dict[str, Any]],
     ) -> dict[str, Any]:
-        target = goal.get("target_object", "red_cube")
-        destination = goal.get("destination", "bin")
+        target, destination = _resolve_mock_goal(goal, objects)
         holding = robot.get("holding")
 
         best = retrieved_patches[0] if retrieved_patches and isinstance(retrieved_patches[0], dict) else None
@@ -964,8 +1017,10 @@ class MockPlannerProvider:
                 retrieved_patches=retrieved_patches if isinstance(retrieved_patches, list) else [],
             )
         else:
-            target = goal.get("target_object", "red_cube")
-            destination = goal.get("destination", "bin")
+            target, destination = _resolve_mock_goal(
+                goal if isinstance(goal, dict) else {},
+                objects if isinstance(objects, dict) else {},
+            )
             holding = robot.get("holding")
 
             if holding is not None:

@@ -182,14 +182,14 @@ def _plot_grouped_metric(
         ax.spines["right"].set_visible(False)
         ax.legend(
             loc="upper center",
-            bbox_to_anchor=(0.5, -0.16),
+            bbox_to_anchor=(0.5, -0.21),
             ncol=2,
             frameon=False,
             fontsize=8.5,
         )
         fig.suptitle(title, fontsize=12, fontweight="bold", y=0.98)
         ax.set_title(subtitle, fontsize=8.5, color="#4B5563", pad=8)
-        fig.tight_layout(rect=(0.0, 0.04, 1.0, 0.93))
+        fig.tight_layout(rect=(0.0, 0.06, 1.0, 0.93))
         return _atomic_save_png(fig, target_path)
     finally:
         plt.close(fig)
