@@ -1,0 +1,162 @@
+@import "tailwindcss";
+
+:root {
+  /* Three-layer industrial robotics token architecture */
+  /* 1. Primitives */
+  --raw-obsidian: #0a0d12;
+  --raw-slate-950: #111620;
+  --raw-slate-900: #161d2a;
+  --raw-slate-800: #1e2633;
+  --raw-slate-600: #5a6d8a;
+  --raw-ink-100: #e6ecf5;
+  --raw-ink-300: #a3b1c6;
+  --raw-ink-400: #8090a8;
+
+  /* Semantic accents */
+  --raw-emerald-500: #10b981;
+  --raw-emerald-400: #34d399;
+  --raw-amber-500: #f59e0b;
+  --raw-amber-400: #fbbf24;
+  --raw-crimson-500: #ef4444;
+  --raw-crimson-400: #f87171;
+  --raw-cyan-400: #22d3ee;
+
+  /* Okabe-Ito colorblind-safe ablation palette */
+  --chart-arm0: #0072b2;
+  --chart-arm1: #e69f00;
+  --chart-arm2: #009e73;
+  --chart-arm3: #cc79a7;
+
+  /* 2. Semantic tokens */
+  --bg-canvas: var(--raw-obsidian);
+  --bg-surface: var(--raw-slate-950);
+  --bg-elevated: var(--raw-slate-900);
+  --border-hairline: var(--raw-slate-800);
+  --border-control: var(--raw-slate-600);
+  --text-primary: var(--raw-ink-100);
+  --text-secondary: var(--raw-ink-300);
+  --text-muted: var(--raw-ink-400);
+
+  --status-safe: var(--raw-emerald-500);
+  --status-safe-text: var(--raw-emerald-400);
+  --status-warn: var(--raw-amber-500);
+  --status-warn-text: var(--raw-amber-400);
+  --status-alert: var(--raw-crimson-500);
+  --status-alert-text: var(--raw-crimson-400);
+  --status-telemetry: var(--raw-cyan-400);
+
+  /* 3. Typography & layout tokens */
+  --font-sans: "Space Grotesk", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --header-height: 56px;
+
+  color-scheme: dark;
+}
+
+html {
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  scroll-padding-top: calc(var(--header-height) + 12px);
+}
+
+@media (pointer: fine) {
+  html {
+    overscroll-behavior: none;
+  }
+}
+
+body {
+  margin: 0;
+  min-height: 100dvh;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  -webkit-tap-highlight-color: rgba(34, 211, 238, 0.16);
+}
+
+.font-mono-tech {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Native select readability across browsers */
+select {
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+}
+
+select option {
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+/* Crisp accessible keyboard focus ring without grey transition interpolation */
+:where(button, a, input, select, textarea, [tabindex]):not([tabindex="-1"]) {
+  outline-color: var(--status-telemetry);
+  touch-action: manipulation;
+}
+
+:where(button, a, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--status-telemetry);
+  outline-offset: 2px;
+}
+
+/* Skip link for keyboard navigation */
+.skip-link {
+  position: absolute;
+  inset-inline-start: 12px;
+  top: -48px;
+  z-index: 60;
+  padding: 8px 14px;
+  border-radius: 4px;
+  background-color: var(--status-telemetry);
+  color: #061018;
+  font-weight: 600;
+  font-size: 0.875rem;
+  text-decoration: none;
+  transition: top 120ms ease-out;
+}
+
+.skip-link:focus {
+  top: 10px;
+}
+
+/* Subtle tactical grid pattern for telemetry stage */
+.bg-tactical-grid {
+  background-image:
+    linear-gradient(to right, rgba(30, 38, 51, 0.45) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(30, 38, 51, 0.45) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+@keyframes pulse-indicator {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.4;
+  }
+}
+
+.animate-telemetry-pulse {
+  animation: pulse-indicator 1.6s ease-in-out 2;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-telemetry-pulse,
+  .animate-spin {
+    animation: none !important;
+  }
+
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+  }
+}
