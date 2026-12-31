@@ -388,3 +388,56 @@ class RobotEnvAdapter(Protocol):
     def close(self) -> None:
         """Release MuJoCo and offscreen OpenGL resources cleanly."""
         ...
+
+
+RESIDUAL_ENV_SCHEMA_VERSION: str = "residual_skill_env_v1"
+RESIDUAL_OBS_DIM: int = 35
+RESIDUAL_ACTION_DIM: int = 6
+RESIDUAL_ACTION_NAMES: tuple[str, ...] = (
+    "z_offset_delta",
+    "speed_scale_delta",
+    "approach_pitch_deg_delta",
+    "push_dx_delta",
+    "push_dy_delta",
+    "release_height_delta",
+)
+RESIDUAL_ACTION_SCALES: dict[str, float] = {
+    "z_offset_delta": 0.025,
+    "speed_scale_delta": 0.35,
+    "approach_pitch_deg_delta": 20.0,
+    "push_dx_delta": 0.10,
+    "push_dy_delta": 0.10,
+    "release_height_delta": 0.03,
+}
+
+
+class ResidualEnvSpec(BaseModel):
+    """Immutable specification of the M4 ResidualSkillEnv observation/action contract."""
+
+    model_config = _FROZEN_STRICT_MODEL_CONFIG
+
+    schema_version: StrictStr = RESIDUAL_ENV_SCHEMA_VERSION
+    obs_dim: StrictInt = RESIDUAL_OBS_DIM
+    action_dim: StrictInt = RESIDUAL_ACTION_DIM
+    action_names: tuple[StrictStr, ...] = RESIDUAL_ACTION_NAMES
+    obs_clip_low: FiniteFloat = -10.0
+    obs_clip_high: FiniteFloat = 10.0
+
+    @model_validator(mode="after")
+    def _validate_residual_spec(self) -> ResidualEnvSpec:
+        if not self.schema_version.strip():
+            raise ValueError("schema_version must be a non-empty string")
+        if self.obs_dim < 1:
+            raise ValueError(f"obs_dim must be >= 1, got {self.obs_dim}")
+        if self.action_dim < 1:
+            raise ValueError(f"action_dim must be >= 1, got {self.action_dim}")
+        if len(self.action_names) != self.action_dim:
+            raise ValueError(
+                f"len(action_names)={len(self.action_names)} must match action_dim={self.action_dim}"
+            )
+        if self.obs_clip_low >= self.obs_clip_high:
+            raise ValueError(
+                f"obs_clip_low ({self.obs_clip_low}) must be strictly less than "
+                f"obs_clip_high ({self.obs_clip_high})"
+            )
+        return self
