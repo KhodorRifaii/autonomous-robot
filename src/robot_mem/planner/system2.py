@@ -30,6 +30,7 @@ from robot_mem.memory.recovery import (
     FailureDiagnostician,
     PendingConsolidation,
     consolidate_pending_patches,
+    skill_applied_patch,
 )
 from robot_mem.memory.retriever import MemoryRetriever, extract_spatial_relations
 from robot_mem.memory.schema import RetrievedPatch
@@ -413,7 +414,10 @@ async def run_episode(
     had_failure = False
 
     active_patches: list[RetrievedPatch] = []
-    reused_patch_ids: list[str] = []
+    retrieved_patch_map: dict[str, RetrievedPatch] = {}
+    shown_patch_ids: list[str] = []
+    applied_patch_ids: set[str] = set()
+    reuse_outcomes: dict[str, bool] = {}
     failed_reused_ids: set[str] = set()
     pending_consolidations: list[PendingConsolidation] = []
     consolidated_patch_ids: list[str] = []
@@ -445,8 +449,7 @@ async def run_episode(
             if proactive:
                 active_patches = list(proactive)
                 for p in proactive:
-                    if p.episode_id not in reused_patch_ids:
-                        reused_patch_ids.append(p.episode_id)
+                    retrieved_patch_map[p.episode_id] = p
 
         for step_idx in range(max_steps):
             if state.goal.success:
@@ -486,6 +489,10 @@ async def run_episode(
                     )
                 break
 
+            for p in active_patches:
+                if p.episode_id in retrieved_patch_map and p.episode_id not in shown_patch_ids:
+                    shown_patch_ids.append(p.episode_id)
+
             provider_meta = _sanitize_utf8_value(provider_meta)
             planner_calls += 1
             total_latency_ms += float(provider_meta.get("latency_ms", 0.0) or 0.0)
@@ -497,6 +504,15 @@ async def run_episode(
 
             result = adapter.execute_skill(skill_call)
             history.append(result)
+
+            call_dict = skill_call.model_dump()
+            for pending_item in pending_consolidations:
+                pending_item.post_diagnosis_skills.append((call_dict, bool(result.ok)))
+                if result.ok and skill_applied_patch(call_dict, pending_item.diagnosis.candidate_patch):
+                    pending_item.effect_verified = True
+            for p in active_patches:
+                if p.episode_id in retrieved_patch_map and skill_applied_patch(call_dict, p.recovery_patch):
+                    applied_patch_ids.add(p.episode_id)
 
             if result.status == "REJECTED_BY_SAFETY" or result.safety_error is not None:
                 safety_violations += 1
@@ -513,7 +529,7 @@ async def run_episode(
                 seed=seed,
                 step_index=step_idx,
                 scene_graph=scene_graph,
-                skill_call=skill_call.model_dump(),
+                skill_call=call_dict,
                 skill_result=result.model_dump(),
                 provider_meta=provider_meta,
                 planner_error=None,
@@ -531,20 +547,21 @@ async def run_episode(
 
             # Reactive failure attribution & recovery patch lookup/diagnosis
             if not result.ok:
-                # If a proactively reused patch just failed, penalize it immediately
-                if active_patches and memory_store is not None:
-                    top_used = active_patches[0]
-                    if (
-                        top_used.episode_id in reused_patch_ids
-                        and top_used.episode_id not in failed_reused_ids
-                    ):
-                        memory_store.record_reuse_outcome(top_used.episode_id, succeeded=False)
-                        failed_reused_ids.add(top_used.episode_id)
-
                 sig_raw = result.verifier_signal
                 sig: VerifierSignal = (
                     sig_raw if sig_raw in VERIFIER_SIGNALS else "runtime_exception"  # type: ignore[assignment]
                 )
+                # Penalize a reused patch ONLY if the same failure signal recurs after it was applied
+                for p in active_patches:
+                    if (
+                        p.episode_id in retrieved_patch_map
+                        and p.episode_id in applied_patch_ids
+                        and p.verifier_signal == sig
+                        and p.episode_id not in failed_reused_ids
+                    ):
+                        reuse_outcomes[p.episode_id] = False
+                        failed_reused_ids.add(p.episode_id)
+
                 post_sg = build_scene_graph(state)
                 recovered_patches: list[RetrievedPatch] = []
                 if active_retriever is not None:
@@ -562,8 +579,7 @@ async def run_episode(
                 if recovered_patches:
                     active_patches = recovered_patches
                     for p in recovered_patches:
-                        if p.episode_id not in reused_patch_ids:
-                            reused_patch_ids.append(p.episode_id)
+                        retrieved_patch_map[p.episode_id] = p
                 elif diagnostician is not None:
                     diagnosis = diagnostician.diagnose(
                         post_sg,
@@ -581,7 +597,7 @@ async def run_episode(
                                 object_tags=sorted(post_sg.get("objects", {}).keys()),
                                 spatial_relations=extract_spatial_relations(post_sg),
                                 failed_skill_name=skill_call.skill,
-                                failed_skill_args=skill_call.model_dump(),
+                                failed_skill_args=call_dict,
                                 diagnosis=diagnosis,
                             )
                         )
@@ -601,16 +617,17 @@ async def run_episode(
                             )
                         ]
 
-        # Post-episode verified-only consolidation & reuse utility updates
-        if memory_store is not None:
-            for reused_id in reused_patch_ids:
-                if reused_id in failed_reused_ids:
-                    continue
-                memory_store.record_reuse_outcome(reused_id, succeeded=task_success)
+        # Post-episode verified-only consolidation & single per-episode reuse utility updates
+        # (completely skipped on provider/planner outages)
+        if memory_store is not None and episode_error is None:
+            for pid in shown_patch_ids:
+                outcome = reuse_outcomes.get(pid, task_success)
+                memory_store.record_reuse_outcome(pid, succeeded=outcome)
             consolidated_patch_ids = consolidate_pending_patches(
                 memory_store,
                 pending_consolidations,
                 task_success=task_success,
+                reused_patch_ids=shown_patch_ids,
             )
     finally:
         if recorder_attached and hasattr(adapter, "attach_recorder"):
@@ -643,7 +660,7 @@ async def run_episode(
         total_planner_latency_ms=round(total_latency_ms, 2),
         avg_planner_latency_ms=round(avg_latency, 2),
         providers_used=providers_used,
-        reused_patch_ids=reused_patch_ids,
+        reused_patch_ids=shown_patch_ids,
         consolidated_patch_ids=consolidated_patch_ids,
         mp4_path=str(recorder.output_path) if recorder is not None else None,
         jsonl_path=str(jsonl_path.resolve()) if jsonl_path is not None else None,

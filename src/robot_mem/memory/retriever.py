@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 from collections.abc import Sequence
 from typing import Any
 
 from robot_mem.contracts import ScenarioName, VerifierSignal
+from robot_mem.memory.recovery import clamp_recovery_patch
 from robot_mem.memory.schema import RetrievedPatch
 from robot_mem.memory.store import EpisodicMemoryStore, build_embedding_text
 
+logger = logging.getLogger(__name__)
 _ALNUM_RUN_RE = re.compile(r"[A-Za-z0-9]+")
 _NON_WS_NON_ALNUM_RE = re.compile(r"[^\sA-Za-z0-9]")
 
@@ -108,6 +111,11 @@ class MemoryRetriever:
         active_set = set(active_tags)
         ranked: list[RetrievedPatch] = []
         for rec in candidates:
+            try:
+                safe_patch = clamp_recovery_patch(rec.recovery_patch)
+            except ValueError as exc:
+                logger.warning("Skipping unclampable candidate patch %r: %s", rec.episode_id, exc)
+                continue
             dist = distances.get(rec.episode_id, 1.0)
             vec_sim = min(1.0, max(0.0, 1.0 - float(dist)))
             overlap = _jaccard_overlap(active_set, set(rec.object_tags))
@@ -123,7 +131,7 @@ class MemoryRetriever:
                     verifier_signal=rec.verifier_signal,
                     failed_skill_name=rec.failed_skill_name,
                     root_cause=rec.root_cause,
-                    recovery_patch=rec.recovery_patch,
+                    recovery_patch=safe_patch,
                     uses=rec.uses,
                     success_rate_on_reuse=rec.success_rate_on_reuse,
                     vec_sim=round(vec_sim, 6),

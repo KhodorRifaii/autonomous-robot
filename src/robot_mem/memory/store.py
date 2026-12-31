@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -15,11 +16,13 @@ from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 import sqlite_vec
+from pydantic import ValidationError
 
 from robot_mem.memory.recovery import clamp_recovery_patch
 from robot_mem.memory.schema import (
     EPISODES_INDEXES_SQL,
     EPISODES_TABLE_SQL,
+    MEMORY_META_TABLE_SQL,
     EpisodeMemoryRecord,
     RecoveryPatch,
     _check_regular_unlinked_file,
@@ -27,7 +30,20 @@ from robot_mem.memory.schema import (
     episode_vecs_table_sql,
 )
 
+logger = logging.getLogger(__name__)
 _TOKEN_RE = re.compile(r"[a-z0-9_]+")
+_VEC_DIM_RE = re.compile(r"float\[(\d+)\]")
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant {token!r} is forbidden")
+
+
+def _safe_json_loads(raw: str) -> Any:
+    try:
+        return json.loads(raw, parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError, TypeError) as exc:
+        raise ValueError(f"Invalid JSON in memory.db: {exc}") from exc
 
 
 @runtime_checkable
@@ -43,6 +59,8 @@ class TextEmbedder(Protocol):
 
 class HashingTextEmbedder:
     """Zero-cost deterministic offline embedder via BLAKE2b signed word + char n-gram hashing."""
+
+    embedder_id: str = "hashing-blake2b-v1"
 
     def __init__(self, dim: int = 128) -> None:
         if isinstance(dim, bool) or not isinstance(dim, int) or dim < 8 or dim > 4096:
@@ -127,9 +145,51 @@ class EpisodicMemoryStore:
                 raise RuntimeError("sqlite-vec failed to initialize (vec_version() empty)")
             self.vec_version: str = str(row[0])
 
+            embedder_id = str(getattr(self.embedder, "embedder_id", type(self.embedder).__name__))
+            expected_dim = self.embedder.dim
+            if isinstance(expected_dim, bool) or not isinstance(expected_dim, int) or expected_dim < 1 or expected_dim > 4096:
+                raise ValueError(f"Embedding dim must be an integer in [1, 4096], got {expected_dim!r}")
+
             with self._conn:
+                self._conn.execute(MEMORY_META_TABLE_SQL)
+                meta_rows = {
+                    str(r["key"]): str(r["value"])
+                    for r in self._conn.execute("SELECT key, value FROM memory_meta").fetchall()
+                }
+                if "embedding_dim" in meta_rows:
+                    stored_dim = int(meta_rows["embedding_dim"])
+                    if stored_dim != expected_dim:
+                        raise ValueError(
+                            f"Embedder dimension mismatch for {self.db_path}: "
+                            f"DB has embedding_dim={stored_dim}, embedder has dim={expected_dim}"
+                        )
+                else:
+                    vec_schema_row = self._conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type='table' AND name='episode_vecs'"
+                    ).fetchone()
+                    if vec_schema_row is not None and vec_schema_row[0]:
+                        m = _VEC_DIM_RE.search(str(vec_schema_row[0]))
+                        if m is not None and int(m.group(1)) != expected_dim:
+                            raise ValueError(
+                                f"Embedder dimension mismatch for {self.db_path}: "
+                                f"episode_vecs has dim={int(m.group(1))}, embedder has dim={expected_dim}"
+                            )
+                if "embedder_id" in meta_rows and meta_rows["embedder_id"] != embedder_id:
+                    raise ValueError(
+                        f"Embedder ID mismatch for {self.db_path}: "
+                        f"DB has embedder_id={meta_rows['embedder_id']!r}, got {embedder_id!r}"
+                    )
+
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO memory_meta (key, value) VALUES (?, ?)",
+                    ("embedding_dim", str(expected_dim)),
+                )
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO memory_meta (key, value) VALUES (?, ?)",
+                    ("embedder_id", embedder_id),
+                )
                 self._conn.execute(EPISODES_TABLE_SQL)
-                self._conn.execute(episode_vecs_table_sql(self.embedder.dim))
+                self._conn.execute(episode_vecs_table_sql(expected_dim))
                 for idx_sql in EPISODES_INDEXES_SQL:
                     self._conn.execute(idx_sql)
 
@@ -157,21 +217,24 @@ class EpisodicMemoryStore:
 
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> EpisodeMemoryRecord:
-        patch_dict = json.loads(row["recovery_patch_json"])
-        patch = RecoveryPatch.model_validate(patch_dict)
+        patch_dict = _safe_json_loads(row["recovery_patch_json"])
+        patch = clamp_recovery_patch(RecoveryPatch.model_validate(patch_dict))
+        raw_verified = row["verified_success"]
+        if isinstance(raw_verified, bool) or raw_verified not in (0, 1):
+            raise ValueError(f"Invalid verified_success value in memory.db: {raw_verified!r}")
         return EpisodeMemoryRecord(
             episode_id=row["episode_id"],
             scenario=row["scenario"],
             task_name=row["task_name"],
             instruction=row["instruction"],
-            object_tags=json.loads(row["object_tags_json"]),
+            object_tags=_safe_json_loads(row["object_tags_json"]),
             failed_skill_name=row["failed_skill_name"],
-            failed_skill_args=json.loads(row["failed_skill_args_json"]),
+            failed_skill_args=_safe_json_loads(row["failed_skill_args_json"]),
             verifier_signal=row["verifier_signal"],
             failure_stage=row["failure_stage"],
             root_cause=row["root_cause"],
             recovery_patch=patch,
-            verified_success=bool(row["verified_success"]),
+            verified_success=(raw_verified == 1),
             uses=int(row["uses"]),
             success_rate_on_reuse=float(row["success_rate_on_reuse"]),
             created_at=row["created_at"],
@@ -187,14 +250,17 @@ class EpisodicMemoryStore:
         """Persist or update one verified episode row + its ``episode_vecs`` vector atomically.
 
         Enforces the verified-only consolidation invariant: raises ``ValueError`` if
-        ``record.verified_success`` is ``False``.
+        ``record.verified_success`` is not strictly ``True``. Preserves existing ``uses``
+        and ``success_rate_on_reuse`` when re-upserting an existing ``episode_id``.
         """
         conn = self._require_open()
-        if not record.verified_success:
+        if record.verified_success is not True:
             raise ValueError(
                 f"Refusing to persist unverified episode {record.episode_id!r} into memory.db; "
                 "only verified_success=True episodes may be consolidated."
             )
+        if not isinstance(record.episode_id, str) or not record.episode_id.strip():
+            raise ValueError("episode_id must be a non-empty string")
         safe_patch = clamp_recovery_patch(record.recovery_patch)
         safe_record = record.model_copy(update={"recovery_patch": safe_patch})
 
@@ -231,8 +297,6 @@ class EpisodicMemoryStore:
                     root_cause = excluded.root_cause,
                     recovery_patch_json = excluded.recovery_patch_json,
                     verified_success = excluded.verified_success,
-                    uses = excluded.uses,
-                    success_rate_on_reuse = excluded.success_rate_on_reuse,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -325,12 +389,27 @@ class EpisodicMemoryStore:
             sql = "SELECT * FROM episodes WHERE " + " AND ".join(clauses) + " ORDER BY episode_id ASC"
             return list(conn.execute(sql, tuple(params)).fetchall())
 
+        def _parse_rows(rows: Sequence[sqlite3.Row]) -> list[EpisodeMemoryRecord]:
+            parsed: list[EpisodeMemoryRecord] = []
+            for r in rows:
+                try:
+                    parsed.append(self._row_to_record(r))
+                except (ValueError, ValidationError, TypeError, OverflowError) as exc:
+                    logger.warning(
+                        "Skipping corrupt or unclampable episode row %r: %s",
+                        r["episode_id"] if "episode_id" in r.keys() else "<unknown>",
+                        exc,
+                    )
+            return parsed
+
         if verifier_signal is not None:
             exact_rows = _query(require_signal=True)
             if exact_rows:
-                return [self._row_to_record(r) for r in exact_rows]
+                exact_parsed = _parse_rows(exact_rows)
+                if exact_parsed:
+                    return exact_parsed
         broad_rows = _query(require_signal=False)
-        return [self._row_to_record(r) for r in broad_rows]
+        return _parse_rows(broad_rows)
 
     def query_vector_distances(
         self,
@@ -350,11 +429,11 @@ class EpisodicMemoryStore:
             chunk = unique_ids[start : start + chunk_size]
             placeholders = ",".join("?" for _ in chunk)
             sql = (
-                "SELECT episode_id, distance FROM episode_vecs "
-                f"WHERE embedding MATCH ? AND k = ? AND episode_id IN ({placeholders}) "
+                "SELECT episode_id, vec_distance_cosine(embedding, ?) AS distance "
+                f"FROM episode_vecs WHERE episode_id IN ({placeholders}) "
                 "ORDER BY distance ASC"
             )
-            params: list[Any] = [vec_bytes, len(chunk), *chunk]
+            params: list[Any] = [vec_bytes, *chunk]
             rows = conn.execute(sql, tuple(params)).fetchall()
             for row in rows:
                 out[str(row["episode_id"])] = float(row["distance"])

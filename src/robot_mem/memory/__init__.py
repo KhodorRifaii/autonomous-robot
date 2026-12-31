@@ -5,6 +5,7 @@ from robot_mem.memory.recovery import (
     PendingConsolidation,
     clamp_recovery_patch,
     consolidate_pending_patches,
+    skill_applied_patch,
 )
 from robot_mem.memory.retriever import (
     MemoryRetriever,
@@ -15,6 +16,7 @@ from robot_mem.memory.retriever import (
 from robot_mem.memory.schema import (
     EPISODES_INDEXES_SQL,
     EPISODES_TABLE_SQL,
+    MEMORY_META_TABLE_SQL,
     EpisodeMemoryRecord,
     FailureDiagnosis,
     FailureStage,
@@ -41,6 +43,7 @@ __all__ = [
     "FailureDiagnostician",
     "FailureStage",
     "HashingTextEmbedder",
+    "MEMORY_META_TABLE_SQL",
     "MemoryRetriever",
     "PatchType",
     "PendingConsolidation",
@@ -55,5 +58,6 @@ __all__ = [
     "estimate_tokens",
     "extract_spatial_relations",
     "format_patches_for_prompt",
+    "skill_applied_patch",
     "validate_db_path",
 ]

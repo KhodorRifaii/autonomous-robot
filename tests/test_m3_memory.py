@@ -294,11 +294,32 @@ def test_three_stage_retriever_utility_decay_and_prompt_budget(tmp_path: Path) -
     parsed = json.loads(formatted)
     assert isinstance(parsed, list) and len(parsed) >= 1
 
-    # Raw dict retrieved_patches path in build_user_payload enforces the same cap
+    # Validated dict retrieved_patches path in build_user_payload enforces the same cap
     from robot_mem.planner import build_user_payload
 
-    raw_oversized = [{"patch_id": f"r{i}", "cause": "X" * 900} for i in range(4)]
-    user_json = json.loads(build_user_payload(sg, [], retrieved_patches=raw_oversized))
+    dict_oversized = [
+        {
+            "episode_id": f"r{i}",
+            "scenario": "slippery_grasp",
+            "verifier_signal": "object_slipped_during_lift",
+            "failed_skill_name": "grasp",
+            "root_cause": "X" * 900,
+            "recovery_patch": {
+                "patch_id": f"r{i}",
+                "patch_type": "param_delta",
+                "symbolic_prefix": [],
+                "param_delta": {"z_offset": -0.012},
+                "root_cause": "X" * 900,
+            },
+            "uses": 1,
+            "success_rate_on_reuse": 1.0,
+            "vec_sim": 0.9,
+            "object_overlap": 1.0,
+            "score": 0.9,
+        }
+        for i in range(4)
+    ]
+    user_json = json.loads(build_user_payload(sg, [], retrieved_patches=dict_oversized))
     if "retrieved_patches" in user_json:
         rendered_raw = json.dumps(user_json["retrieved_patches"], separators=(",", ":"))
         assert len(rendered_raw) <= 1400
@@ -372,6 +393,7 @@ def test_clamp_recovery_patch_diagnostician_and_verified_only_consolidation(tmp_
             failed_skill_name="grasp",
             failed_skill_args={"skill": "grasp", "target": "red_cube"},
             diagnosis=d_slip,
+            effect_verified=True,
         )
     ]
     with EpisodicMemoryStore(tmp_path / "c" / "memory.db") as store:
@@ -380,3 +402,408 @@ def test_clamp_recovery_patch_diagnostician_and_verified_only_consolidation(tmp_
         saved = consolidate_pending_patches(store, pending, task_success=True)
         assert len(saved) == 1
         assert store.count_episodes(verified_only=True) == 1
+
+
+def test_r3_single_candidate_vector_distance_and_parity(tmp_path: Path) -> None:
+    sg = _sample_scene_graph(with_obstacle=False)
+    with EpisodicMemoryStore(tmp_path / "r3" / "memory.db") as store:
+        store.upsert_episode(
+            _make_record(
+                episode_id="ep_close",
+                scenario="blocking_obstacle",
+                verifier_signal="blocked_by_obstacle",
+            ),
+            spatial_relations=["red_cube:blocked_top_by(obstacle)"],
+        )
+        store.upsert_episode(
+            _make_record(
+                episode_id="ep_target",
+                scenario="slippery_grasp",
+                verifier_signal="object_slipped_during_lift",
+            ),
+            spatial_relations=["red_cube:on(table)"],
+        )
+        qvec = store.embedder.embed("blocking_obstacle | Pick up red_cube | red_cube:blocked_top_by(obstacle)")
+        dist_both = store.query_vector_distances(qvec, ["ep_close", "ep_target"])
+        dist_single = store.query_vector_distances(qvec, ["ep_target"])
+        assert "ep_target" in dist_single
+        assert dist_single["ep_target"] == pytest.approx(dist_both["ep_target"], abs=1e-6)
+
+        hits = MemoryRetriever(store).retrieve(
+            sg,
+            scenario="slippery_grasp",
+            skill_name="grasp",
+            verifier_signal="object_slipped_during_lift",
+            top_k=3,
+        )
+        assert len(hits) == 1
+        assert hits[0].episode_id == "ep_target"
+        assert hits[0].vec_sim > 0.0
+
+
+def test_r7_r9_u4_u5_store_and_schema_hardening(tmp_path: Path) -> None:
+    from pydantic import ValidationError
+
+    from robot_mem.memory import validate_db_path
+
+    # R7: min_length=1 on episode_id
+    with pytest.raises(ValidationError):
+        _make_record(episode_id="")
+    with pytest.raises(ValidationError):
+        _make_record(episode_id="   ")
+
+    # U5: case-insensitive file: URI rejection
+    with pytest.raises(ValueError):
+        validate_db_path("FILE:memdb1?mode=memory")
+
+    # U4: hard-linked, FIFO, and directory sidecars refused
+    for suffix in ("-journal", "-wal", "-shm"):
+        d_hl = tmp_path / f"side_hl_{suffix}"
+        d_hl.mkdir()
+        src = d_hl / "other.txt"
+        src.write_text("x", encoding="utf-8")
+        os.link(src, d_hl / f"memory.db{suffix}")
+        with pytest.raises(ValueError):
+            validate_db_path(d_hl / "memory.db")
+
+        d_fifo = tmp_path / f"side_fifo_{suffix}"
+        d_fifo.mkdir()
+        os.mkfifo(d_fifo / f"memory.db{suffix}")
+        with pytest.raises(ValueError):
+            validate_db_path(d_fifo / "memory.db")
+
+        d_dir = tmp_path / f"side_dir_{suffix}"
+        d_dir.mkdir()
+        (d_dir / f"memory.db{suffix}").mkdir()
+        with pytest.raises(ValueError):
+            validate_db_path(d_dir / "memory.db")
+
+    db_path = tmp_path / "hardened" / "memory.db"
+    with EpisodicMemoryStore(db_path) as store:
+        # R7: model_construct(verified_success="no") rejected
+        bad_construct = EpisodeMemoryRecord.model_construct(
+            episode_id="bad_bool",
+            scenario="slippery_grasp",
+            task_name="t",
+            instruction="i",
+            object_tags=["red_cube"],
+            failed_skill_name="grasp",
+            failed_skill_args={},
+            verifier_signal="object_slipped_during_lift",
+            failure_stage="execution",
+            root_cause="rc",
+            recovery_patch=RecoveryPatch(
+                patch_id="p",
+                patch_type="param_delta",
+                symbolic_prefix=[],
+                param_delta={"z_offset": -0.01},
+                root_cause="rc",
+            ),
+            verified_success="no",
+            uses=1,
+            success_rate_on_reuse=1.0,
+            created_at="2026-12-17T00:00:00Z",
+            updated_at="2026-12-17T00:00:00Z",
+        )
+        with pytest.raises(ValueError, match="unverified"):
+            store.upsert_episode(bad_construct)
+
+        # R7: re-upsert preserves uses and success_rate_on_reuse
+        store.upsert_episode(_make_record(episode_id="ep_keep"))
+        for _ in range(5):
+            store.record_reuse_outcome("ep_keep", succeeded=True)
+        before = store.get_episode("ep_keep")
+        assert before is not None and before.uses == 6
+        store.upsert_episode(_make_record(episode_id="ep_keep", root_cause="updated cause"))
+        after = store.get_episode("ep_keep")
+        assert after is not None and after.uses == 6 and after.success_rate_on_reuse == 1.0
+
+    # R9: fail-fast embedder dim & ID mismatch on DB open
+    with pytest.raises(ValueError, match="dimension"):
+        EpisodicMemoryStore(db_path, embedder=HashingTextEmbedder(dim=64))
+
+    class _OtherEmbedder:
+        dim = 128
+        embedder_id = "other-embedder-v1"
+
+        def embed(self, text: str) -> np.ndarray:
+            out = np.zeros(128, dtype=np.float32)
+            out[0] = 1.0
+            return out
+
+    with pytest.raises(ValueError, match="Embedder ID"):
+        EpisodicMemoryStore(db_path, embedder=_OtherEmbedder())
+
+
+def test_u2_u3_r8_clamp_read_path_and_prompt_validation(tmp_path: Path) -> None:
+    from pydantic import ValidationError
+
+    from robot_mem.planner import build_user_payload
+
+    # U2: surrogates, bool, non-finite, 10**400, unknown extra keys, OOB target_xyz
+    bad_prefixes = [
+        [{"skill": "grasp", "target": "red_\ud800cube"}],
+        [{"skill": "grasp", "target": "red_cube", "bad_\ud800key": 1}],
+        [{"skill": "grasp", "target": "red_cube", "z_offset": True}],
+        [{"skill": "grasp", "target": "red_cube", "z_offset": np.bool_(True)}],
+        [{"skill": "grasp", "target": "red_cube", "z_offset": float("nan")}],
+        [{"skill": "grasp", "target": "red_cube", "z_offset": 10**400}],
+        [{"skill": "grasp", "target": "red_cube", "extra_key": "nope"}],
+        [{"skill": "move_to", "target_xyz": [0.95, 0.0, 1.0], "speed_scale": 0.5}],
+        [{"skill": "move_to", "target_xyz": [0.0, 0.0, 0.2], "speed_scale": 0.5}],
+    ]
+    for prefix in bad_prefixes:
+        p = RecoveryPatch.model_construct(
+            patch_id="p_bad",
+            patch_type="symbolic_prefix",
+            symbolic_prefix=prefix,
+            param_delta={},
+            root_cause="rc",
+        )
+        with pytest.raises(ValueError):
+            clamp_recovery_patch(p)
+
+    # 10**400 in param_delta -> ValueError
+    p_big_delta = RecoveryPatch.model_construct(
+        patch_id="p_big",
+        patch_type="param_delta",
+        symbolic_prefix=[],
+        param_delta={"z_offset": 10**400},
+        root_cause="rc",
+    )
+    with pytest.raises(ValueError):
+        clamp_recovery_patch(p_big_delta)
+
+    # R8 + U5: build_user_payload rejects raw incomplete dicts, mixed invalid lists, bool/0 max_patch_tokens
+    sg = _sample_scene_graph()
+    with pytest.raises((ValueError, ValidationError)):
+        build_user_payload(sg, [], retrieved_patches=[{"patch_id": "r0", "cause": "X"}])  # type: ignore[arg-type]
+
+    valid_rp = RetrievedPatch(
+        episode_id="ep1",
+        scenario="slippery_grasp",
+        verifier_signal="object_slipped_during_lift",
+        failed_skill_name="grasp",
+        root_cause="rc",
+        recovery_patch=RecoveryPatch(
+            patch_id="ep1",
+            patch_type="param_delta",
+            symbolic_prefix=[],
+            param_delta={"z_offset": -0.012},
+            root_cause="rc",
+        ),
+        uses=1,
+        success_rate_on_reuse=1.0,
+        vec_sim=0.9,
+        object_overlap=1.0,
+        score=0.9,
+    )
+    with pytest.raises((ValueError, ValidationError)):
+        build_user_payload(sg, [], retrieved_patches=[valid_rp, {"patch_id": "raw_bad"}])  # type: ignore[list-item]
+    with pytest.raises(ValueError):
+        build_user_payload(sg, [], retrieved_patches=[valid_rp], max_patch_tokens=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        build_user_payload(sg, [], retrieved_patches=[valid_rp], max_patch_tokens=0)
+
+    # U3: tampered DB rows rejected by get_episode and skipped in retrieval
+    db_path = tmp_path / "tampered" / "memory.db"
+    with EpisodicMemoryStore(db_path) as store:
+        store.upsert_episode(_make_record(episode_id="ep_valid"))
+        store.upsert_episode(_make_record(episode_id="ep_tampered_ctrl"))
+        store.upsert_episode(_make_record(episode_id="ep_tampered_nan"))
+
+        bad_ctrl_json = json.dumps(
+            {
+                "patch_id": "ep_tampered_ctrl",
+                "patch_type": "symbolic_prefix",
+                "symbolic_prefix": [{"skill": "move_to", "target_xyz": [0.0, 0.0, 1.0], "ctrl": [0] * 7}],
+                "param_delta": {},
+                "root_cause": "tampered",
+            }
+        )
+        with store._conn:
+            store._conn.execute(
+                "UPDATE episodes SET recovery_patch_json = ? WHERE episode_id = ?",
+                (bad_ctrl_json, "ep_tampered_ctrl"),
+            )
+            store._conn.execute(
+                "UPDATE episodes SET recovery_patch_json = ? WHERE episode_id = ?",
+                ('{"patch_id":"ep_tampered_nan","patch_type":"param_delta","symbolic_prefix":[],"param_delta":{"z_offset":NaN},"root_cause":"nan"}', "ep_tampered_nan"),
+            )
+
+        with pytest.raises(ValueError):
+            store.get_episode("ep_tampered_ctrl")
+        with pytest.raises(ValueError):
+            store.get_episode("ep_tampered_nan")
+
+        hits = MemoryRetriever(store).retrieve(
+            sg,
+            scenario="slippery_grasp",
+            skill_name="grasp",
+            verifier_signal="object_slipped_during_lift",
+            top_k=5,
+        )
+        assert [h.episode_id for h in hits] == ["ep_valid"]
+
+
+def test_r1_r2_r5_reuse_accounting_outage_immunity_and_write_gate(tmp_path: Path) -> None:
+    import asyncio
+
+    from robot_mem.planner import MockPlannerProvider, ProviderUnavailableError, System2Planner, run_episode
+    from robot_mem.sim import SimAdapter
+
+    db_path = tmp_path / "r1r2r5" / "memory.db"
+    planner = System2Planner(MockPlannerProvider(naive_baseline=True))
+
+    with EpisodicMemoryStore(db_path) as store:
+        retriever = MemoryRetriever(store)
+        diagnostician = FailureDiagnostician()
+
+        # R1: 4 successful episodes on slippery_grasp -> uses == 4, success_rate_on_reuse == 1.0
+        for seed in range(4):
+            tr = asyncio.run(
+                run_episode(
+                    SimAdapter(viewer=False, scenario="slippery_grasp", camera_height=120, camera_width=160),
+                    planner,
+                    seed=seed,
+                    max_steps=8,
+                    scenario="slippery_grasp",
+                    memory_store=store,
+                    retriever=retriever,
+                    diagnostician=diagnostician,
+                    close_adapter=True,
+                )
+            )
+            assert tr.task_success is True
+        rec = store.get_episode("slippery_grasp:object_slipped_during_lift:deep_slow_grasp")
+        assert rec is not None
+        assert rec.uses == 4
+        assert rec.success_rate_on_reuse == 1.0
+
+        # R2: Provider outage on step 0 does NOT decay good patch
+        class _OutageProvider:
+            name = "outage"
+            model = "outage-v1"
+
+            async def generate_json(self, system_prompt, user_payload, image_rgb=None):
+                raise ProviderUnavailableError("503 outage", provider="outage", status_code=503)
+
+        outage_tr = asyncio.run(
+            run_episode(
+                SimAdapter(viewer=False, scenario="slippery_grasp", camera_height=120, camera_width=160),
+                System2Planner(_OutageProvider()),
+                seed=0,
+                max_steps=4,
+                scenario="slippery_grasp",
+                memory_store=store,
+                retriever=retriever,
+                diagnostician=diagnostician,
+                close_adapter=True,
+            )
+        )
+        assert outage_tr.error is not None
+        assert outage_tr.reused_patch_ids == []
+        rec_after_outage = store.get_episode("slippery_grasp:object_slipped_during_lift:deep_slow_grasp")
+        assert rec_after_outage is not None
+        assert rec_after_outage.uses == 4
+        assert rec_after_outage.success_rate_on_reuse == 1.0
+
+        # R2b: Outage on Step 1 (after Step 0 succeeded) also skips reuse updates
+        class _Step1OutageProvider(MockPlannerProvider):
+            def __init__(self) -> None:
+                super().__init__(naive_baseline=True)
+                self.calls = 0
+
+            async def generate_json(self, system_prompt, user_payload, image_rgb=None):
+                self.calls += 1
+                if self.calls >= 2:
+                    raise ProviderUnavailableError("step1 outage", provider="outage", status_code=503)
+                return await super().generate_json(system_prompt, user_payload, image_rgb=image_rgb)
+
+        step1_outage_tr = asyncio.run(
+            run_episode(
+                SimAdapter(viewer=False, scenario="slippery_grasp", camera_height=120, camera_width=160),
+                System2Planner(_Step1OutageProvider()),
+                seed=0,
+                max_steps=4,
+                scenario="slippery_grasp",
+                memory_store=store,
+                retriever=retriever,
+                diagnostician=diagnostician,
+                close_adapter=True,
+            )
+        )
+        assert step1_outage_tr.error is not None
+        rec_after_s1 = store.get_episode("slippery_grasp:object_slipped_during_lift:deep_slow_grasp")
+        assert rec_after_s1 is not None
+        assert rec_after_s1.uses == 4
+        assert rec_after_s1.success_rate_on_reuse == 1.0
+
+    # R1b: Same failure signal recurring AFTER patch was applied penalizes ONCE (uses 1 -> 2, not 3)
+    db_r1b = tmp_path / "r1b" / "memory.db"
+    with EpisodicMemoryStore(db_r1b) as store_r1b:
+        ret_r1b = MemoryRetriever(store_r1b)
+        diag_r1b = FailureDiagnostician()
+        tr_recur = asyncio.run(
+            run_episode(
+                SimAdapter(viewer=False, scenario="mid_reach_nudge", camera_height=120, camera_width=160),
+                planner,
+                seed=0,
+                max_steps=8,
+                scenario="mid_reach_nudge",
+                memory_store=store_r1b,
+                retriever=ret_r1b,
+                diagnostician=diag_r1b,
+                close_adapter=True,
+            )
+        )
+        assert tr_recur.task_success is True
+        tr_recur2 = asyncio.run(
+            run_episode(
+                SimAdapter(viewer=False, scenario="mid_reach_nudge", camera_height=120, camera_width=160),
+                planner,
+                seed=1,
+                max_steps=8,
+                scenario="mid_reach_nudge",
+                memory_store=store_r1b,
+                retriever=ret_r1b,
+                diagnostician=diag_r1b,
+                close_adapter=True,
+            )
+        )
+        assert tr_recur2.task_success is True
+        rec_nudge = store_r1b.get_episode("mid_reach_nudge:target_shifted:relocalize_grasp")
+        assert rec_nudge is not None
+        assert rec_nudge.uses == 2
+        assert rec_nudge.success_rate_on_reuse == pytest.approx(0.425, abs=1e-6)
+
+    # R5: mid_reach_nudge where planner ignores diagnosed patch and succeeds with nominal params
+    db_r5 = tmp_path / "r5" / "memory.db"
+
+    class _IgnorePatchMockProvider(MockPlannerProvider):
+        async def generate_json(self, system_prompt, user_payload, image_rgb=None):
+            payload = json.loads(user_payload)
+            payload.pop("retrieved_patches", None)
+            return await super().generate_json(
+                system_prompt,
+                json.dumps(payload, separators=(",", ":"), allow_nan=False),
+                image_rgb=image_rgb,
+            )
+
+    with EpisodicMemoryStore(db_r5) as store_r5:
+        tr_r5 = asyncio.run(
+            run_episode(
+                SimAdapter(viewer=False, scenario="mid_reach_nudge", camera_height=120, camera_width=160),
+                System2Planner(_IgnorePatchMockProvider(naive_baseline=True)),
+                seed=0,
+                max_steps=8,
+                scenario="mid_reach_nudge",
+                memory_store=store_r5,
+                retriever=MemoryRetriever(store_r5),
+                diagnostician=FailureDiagnostician(),
+                close_adapter=True,
+            )
+        )
+        assert tr_r5.task_success is True
+        assert tr_r5.consolidated_patch_ids == []
+        assert store_r5.count_episodes() == 0

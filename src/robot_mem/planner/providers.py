@@ -817,6 +817,20 @@ class MockPlannerProvider:
                 return True
         return False
 
+    @staticmethod
+    def _find_overhead_blocker(
+        target_node: Any, objects: dict[str, Any]
+    ) -> str | None:
+        if not isinstance(target_node, dict):
+            return None
+        for rel in target_node.get("relations", []):
+            if isinstance(rel, str) and rel.startswith("blocked_top_by(") and rel.endswith(")"):
+                cand = rel[len("blocked_top_by(") : -1]
+                cand_node = objects.get(cand)
+                if isinstance(cand_node, dict) and cand_node.get("movable", False):
+                    return cand
+        return None
+
     def _plan_naive_with_optional_patches(
         self,
         *,
@@ -881,6 +895,18 @@ class MockPlannerProvider:
                     }
 
         target_node = objects.get(target, {})
+        # Preserve Phase 1 overhead-blocker heuristic so Arm 0 is never weaker than Phase 1.
+        if not prefix and not delta:
+            blocker_to_push = self._find_overhead_blocker(target_node, objects)
+            if blocker_to_push is not None:
+                return {
+                    "skill": "push_aside",
+                    "target": blocker_to_push,
+                    "dx": 0.10,
+                    "dy": 0.0,
+                    "speed_scale": 0.4,
+                }
+
         if isinstance(target_node, dict) and target_node.get("movable", False):
             z_offset = float(delta.get("z_offset", 0.0))
             pitch_deg = float(delta.get("approach_pitch_deg", 0.0))

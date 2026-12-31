@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import math
+import numbers
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
+
+import numpy as np
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from robot_mem.contracts import (
     SafetyError,
@@ -22,6 +26,7 @@ from robot_mem.memory.schema import (
 )
 from robot_mem.sim.safety import (
     ALLOWED_SKILLS,
+    DEFAULT_WORKSPACE_BOUNDS,
     FORBIDDEN_RAW_KEYS,
     PARAM_BOUNDS,
     SPEED_BOUNDS,
@@ -53,42 +58,112 @@ _ALLOWED_DELTA_BOUNDS: dict[str, tuple[float, float]] = {
 }
 
 
+_SKILL_CALL_ADAPTER: TypeAdapter[SkillCall] = TypeAdapter(SkillCall)
+
+_SKILL_ALLOWED_KEYS: dict[str, frozenset[str]] = {
+    "move_to": frozenset({"skill", "target_xyz", "speed_scale"}),
+    "grasp": frozenset(
+        {"skill", "target", "approach", "z_offset", "approach_pitch_deg", "speed_scale"}
+    ),
+    "place": frozenset(
+        {"skill", "destination", "target_xyz", "release_height", "speed_scale"}
+    ),
+    "push_aside": frozenset({"skill", "target", "dx", "dy", "speed_scale"}),
+}
+
+
 def _normalize_key(key: str) -> str:
     nfkc = unicodedata.normalize("NFKC", key)
     stripped = "".join(ch for ch in nfkc if unicodedata.category(ch) != "Cf")
     return stripped.strip().lower()
 
 
-def _assert_no_forbidden_keys(obj: Any, *, depth: int = 0) -> None:
+def _assert_valid_utf8_str(value: Any, *, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string, got {type(value).__name__}")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{field_name} contains invalid UTF-8 lone surrogate characters") from exc
+    return value
+
+
+def _safe_finite_float(value: Any, *, field_name: str) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{field_name} must be a finite number, got {type(value).__name__}")
+    try:
+        out = float(value)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} cannot be converted to a finite float: {exc}") from exc
+    if not math.isfinite(out):
+        raise ValueError(f"{field_name} must be finite (NaN/Inf forbidden)")
+    return out
+
+
+def _validate_symbolic_payload(obj: Any, *, depth: int = 0) -> None:
     if depth > 12:
         raise ValueError("symbolic_prefix payload exceeds maximum nesting depth")
     if isinstance(obj, Mapping):
         for k, v in obj.items():
-            if not isinstance(k, str):
-                raise ValueError(f"symbolic_prefix keys must be strings, got {type(k).__name__}")
+            _assert_valid_utf8_str(k, field_name="symbolic_prefix key")
             if _normalize_key(k) in FORBIDDEN_RAW_KEYS:
                 raise ValueError(f"Forbidden raw-control key {k!r} is not allowed in RecoveryPatch")
-            _assert_no_forbidden_keys(v, depth=depth + 1)
+            _validate_symbolic_payload(v, depth=depth + 1)
     elif isinstance(obj, (list, tuple)):
         for item in obj:
-            _assert_no_forbidden_keys(item, depth=depth + 1)
+            _validate_symbolic_payload(item, depth=depth + 1)
+    elif isinstance(obj, str):
+        _assert_valid_utf8_str(obj, field_name="symbolic_prefix string")
+    elif isinstance(obj, (bool, np.bool_)):
+        raise ValueError("Boolean values are not allowed in symbolic_prefix")
+    elif isinstance(obj, numbers.Real):
+        _safe_finite_float(obj, field_name="symbolic_prefix number")
+    elif obj is None:
+        return
+    else:
+        raise ValueError(f"Unsupported value type in symbolic_prefix: {type(obj).__name__}")
 
 
 def _clamp_val(val: float, lo: float, hi: float) -> float:
-    return round(min(max(float(val), lo), hi), 6)
+    return round(min(max(_safe_finite_float(val, field_name="patch_value"), lo), hi), 6)
+
+
+def _validate_workspace_xyz(raw_xyz: Any, *, idx: int) -> list[float]:
+    if not isinstance(raw_xyz, (list, tuple)) or len(raw_xyz) != 3:
+        raise ValueError(f"symbolic_prefix[{idx}].target_xyz must be a 3-element coordinate list")
+    coords: list[float] = []
+    for axis, raw_coord in zip(("x", "y", "z"), raw_xyz):
+        coord = _safe_finite_float(raw_coord, field_name=f"symbolic_prefix[{idx}].target_xyz.{axis}")
+        lo, hi = DEFAULT_WORKSPACE_BOUNDS[axis]
+        if coord < lo or coord > hi:
+            raise ValueError(
+                f"symbolic_prefix[{idx}].target_xyz.{axis}={coord} outside "
+                f"DEFAULT_WORKSPACE_BOUNDS [{lo}, {hi}]"
+            )
+        coords.append(round(coord, 6))
+    return coords
 
 
 def clamp_recovery_patch(patch: RecoveryPatch) -> RecoveryPatch:
     """Clamp every continuous param_delta inside SafetyGate bounds and vet symbolic_prefix.
 
-    Raises ``ValueError`` if ``symbolic_prefix`` contains forbidden raw-control keys
-    or unknown skills, or if ``param_delta`` contains unknown parameter names.
+    Raises ``ValueError`` if ``symbolic_prefix`` contains forbidden raw-control keys,
+    unknown skills or extra keys, out-of-workspace coordinates, lone surrogates,
+    booleans, non-finite numbers, or overflow integers, or if ``param_delta`` contains
+    unknown parameter names or invalid numbers.
     """
+    _assert_valid_utf8_str(patch.patch_id, field_name="patch_id")
+    _assert_valid_utf8_str(patch.root_cause, field_name="root_cause")
+    if not isinstance(patch.symbolic_prefix, list):
+        raise ValueError("symbolic_prefix must be a list")
+    if not isinstance(patch.param_delta, Mapping):
+        raise ValueError("param_delta must be a mapping")
+
     cleaned_prefix: list[dict[str, Any]] = []
     for idx, step in enumerate(patch.symbolic_prefix):
         if not isinstance(step, dict):
             raise ValueError(f"symbolic_prefix[{idx}] must be a dict")
-        _assert_no_forbidden_keys(step)
+        _validate_symbolic_payload(step)
 
         skill = step.get("skill")
         if not isinstance(skill, str) or skill not in ALLOWED_SKILLS:
@@ -96,21 +171,37 @@ def clamp_recovery_patch(patch: RecoveryPatch) -> RecoveryPatch:
                 f"symbolic_prefix[{idx}].skill={skill!r} not in allowlist {sorted(ALLOWED_SKILLS)}"
             )
 
+        allowed_keys = _SKILL_ALLOWED_KEYS[skill]
+        extra_keys = set(step.keys()) - allowed_keys
+        if extra_keys:
+            raise ValueError(
+                f"Unknown keys in symbolic_prefix[{idx}] for skill {skill!r}: {sorted(extra_keys)}"
+            )
+
         clamped_step = dict(step)
         if "speed_scale" in clamped_step:
-            raw_spd = clamped_step["speed_scale"]
-            if isinstance(raw_spd, bool) or not isinstance(raw_spd, (int, float)) or not math.isfinite(raw_spd):
-                raise ValueError(f"symbolic_prefix[{idx}].speed_scale must be a finite number")
+            raw_spd = _safe_finite_float(
+                clamped_step["speed_scale"], field_name=f"symbolic_prefix[{idx}].speed_scale"
+            )
             spd_lo, spd_hi = SPEED_BOUNDS[skill]
-            clamped_step["speed_scale"] = _clamp_val(float(raw_spd), float(spd_lo), float(spd_hi))
+            clamped_step["speed_scale"] = _clamp_val(raw_spd, float(spd_lo), float(spd_hi))
 
         for pname in ("z_offset", "approach_pitch_deg", "release_height", "dx", "dy"):
             if pname in clamped_step:
-                raw_p = clamped_step[pname]
-                if isinstance(raw_p, bool) or not isinstance(raw_p, (int, float)) or not math.isfinite(raw_p):
-                    raise ValueError(f"symbolic_prefix[{idx}].{pname} must be a finite number")
+                raw_p = _safe_finite_float(
+                    clamped_step[pname], field_name=f"symbolic_prefix[{idx}].{pname}"
+                )
                 p_lo, p_hi = PARAM_BOUNDS[pname]
-                clamped_step[pname] = _clamp_val(float(raw_p), float(p_lo), float(p_hi))
+                clamped_step[pname] = _clamp_val(raw_p, float(p_lo), float(p_hi))
+
+        if "target_xyz" in clamped_step:
+            if clamped_step["target_xyz"] is None:
+                if skill == "move_to":
+                    raise ValueError(f"symbolic_prefix[{idx}].target_xyz cannot be None for move_to")
+            else:
+                clamped_step["target_xyz"] = _validate_workspace_xyz(
+                    clamped_step["target_xyz"], idx=idx
+                )
 
         if skill == "push_aside":
             dx = float(clamped_step.get("dx", 0.0))
@@ -118,16 +209,25 @@ def clamp_recovery_patch(patch: RecoveryPatch) -> RecoveryPatch:
             if math.hypot(dx, dy) < 1e-6:
                 raise ValueError(f"symbolic_prefix[{idx}] push_aside requires non-zero (dx, dy)")
 
+        try:
+            _SKILL_CALL_ADAPTER.validate_python(clamped_step)
+        except ValidationError as exc:
+            raise ValueError(
+                f"symbolic_prefix[{idx}] failed SkillCall validation: {exc}"
+            ) from exc
+
         cleaned_prefix.append(clamped_step)
 
     cleaned_delta: dict[str, float] = {}
     for key, val in patch.param_delta.items():
+        _assert_valid_utf8_str(key, field_name="param_delta key")
         if key not in _ALLOWED_DELTA_BOUNDS:
             raise ValueError(
                 f"Unknown recovery param_delta key {key!r}; allowed: {sorted(_ALLOWED_DELTA_BOUNDS)}"
             )
+        fval = _safe_finite_float(val, field_name=f"param_delta[{key!r}]")
         lo, hi = _ALLOWED_DELTA_BOUNDS[key]
-        cleaned_delta[key] = _clamp_val(float(val), lo, hi)
+        cleaned_delta[key] = _clamp_val(fval, lo, hi)
 
     return RecoveryPatch(
         patch_id=patch.patch_id,
@@ -349,6 +449,79 @@ class FailureDiagnostician:
         return None
 
 
+def skill_applied_patch(
+    skill_call: SkillCall | Mapping[str, Any],
+    patch: RecoveryPatch,
+) -> bool:
+    """Return True if ``skill_call`` carries ``patch``'s ``symbolic_prefix`` or ``param_delta``."""
+    if isinstance(skill_call, BaseModel):
+        call_dict = skill_call.model_dump()
+    elif isinstance(skill_call, Mapping):
+        call_dict = dict(skill_call)
+    else:
+        return False
+
+    skill_name = call_dict.get("skill")
+    if not isinstance(skill_name, str):
+        return False
+
+    for pstep in patch.symbolic_prefix:
+        if not isinstance(pstep, Mapping) or pstep.get("skill") != skill_name:
+            continue
+        if "target" in pstep and call_dict.get("target") != pstep.get("target"):
+            continue
+        if "destination" in pstep and call_dict.get("destination") != pstep.get("destination"):
+            continue
+        if skill_name == "push_aside":
+            dx = float(call_dict.get("dx", 0.0) or 0.0)
+            dy = float(call_dict.get("dy", 0.0) or 0.0)
+            if math.hypot(dx, dy) < 1e-6:
+                continue
+        elif skill_name == "move_to":
+            pt_want = pstep.get("target_xyz")
+            pt_got = call_dict.get("target_xyz")
+            if (
+                isinstance(pt_want, (list, tuple))
+                and isinstance(pt_got, (list, tuple))
+                and len(pt_want) == 3
+                and len(pt_got) == 3
+                and any(abs(float(a) - float(b)) > 1e-3 for a, b in zip(pt_want, pt_got))
+            ):
+                continue
+        return True
+
+    if patch.param_delta:
+        checks: list[tuple[str, float]] = []
+        if skill_name == "grasp":
+            for k in ("z_offset", "approach_pitch_deg", "speed_scale"):
+                if k in patch.param_delta:
+                    checks.append((k, float(patch.param_delta[k])))
+        elif skill_name == "place":
+            if "release_height" in patch.param_delta:
+                checks.append(("release_height", float(patch.param_delta["release_height"])))
+            if "place_speed_scale" in patch.param_delta:
+                checks.append(("speed_scale", float(patch.param_delta["place_speed_scale"])))
+            elif "speed_scale" in patch.param_delta and "z_offset" not in patch.param_delta:
+                checks.append(("speed_scale", float(patch.param_delta["speed_scale"])))
+        elif skill_name == "push_aside":
+            for k in ("dx", "dy", "speed_scale"):
+                if k in patch.param_delta:
+                    checks.append((k, float(patch.param_delta[k])))
+        elif skill_name == "move_to":
+            if "speed_scale" in patch.param_delta:
+                checks.append(("speed_scale", float(patch.param_delta["speed_scale"])))
+
+        if checks and all(
+            cfield in call_dict
+            and call_dict[cfield] is not None
+            and abs(float(call_dict[cfield]) - target_v) <= 1e-3
+            for cfield, target_v in checks
+        ):
+            return True
+
+    return False
+
+
 @dataclass
 class PendingConsolidation:
     """Candidate failure-recovery entry held in RAM until episode verification succeeds."""
@@ -362,6 +535,8 @@ class PendingConsolidation:
     failed_skill_args: dict[str, Any]
     diagnosis: FailureDiagnosis
     episode_id: str = field(default="")
+    post_diagnosis_skills: list[tuple[dict[str, Any], bool]] = field(default_factory=list)
+    effect_verified: bool = False
 
 
 def consolidate_pending_patches(
@@ -369,14 +544,16 @@ def consolidate_pending_patches(
     pending: Sequence[PendingConsolidation],
     *,
     task_success: bool,
+    reused_patch_ids: Sequence[str] = (),
 ) -> list[str]:
-    """Persist diagnosed patches ONLY after the episode ends with ``task_success=True``."""
+    """Persist diagnosed patches ONLY after ``task_success=True`` and verified patch application."""
     if store is None or not task_success or not pending:
         return []
 
     now_iso = datetime.now(timezone.utc).isoformat()
     saved_ids: list[str] = []
     seen_patch_ids: set[str] = set()
+    reused_set = set(reused_patch_ids)
 
     for item in pending:
         patch = clamp_recovery_patch(item.diagnosis.candidate_patch)
@@ -384,9 +561,21 @@ def consolidate_pending_patches(
             continue
         seen_patch_ids.add(patch.patch_id)
 
+        if item.post_diagnosis_skills:
+            effect_ok = any(
+                ok and skill_applied_patch(call_dict, patch)
+                for call_dict, ok in item.post_diagnosis_skills
+            )
+        else:
+            effect_ok = bool(item.effect_verified)
+        if not effect_ok:
+            continue
+
         episode_id = item.episode_id or patch.patch_id
         existing = store.get_episode(episode_id)
         if existing is not None:
+            if episode_id in reused_set or patch.patch_id in reused_set:
+                continue
             store.record_reuse_outcome(episode_id, succeeded=True)
             saved_ids.append(episode_id)
             continue

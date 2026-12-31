@@ -63,7 +63,7 @@ class EpisodeMemoryRecord(BaseModel):
 
     model_config = _STRICT_CONFIG
 
-    episode_id: StrictStr
+    episode_id: StrictStr = Field(min_length=1)
     scenario: ScenarioName
     task_name: StrictStr
     instruction: StrictStr
@@ -79,6 +79,13 @@ class EpisodeMemoryRecord(BaseModel):
     success_rate_on_reuse: FiniteFloat = 1.0
     created_at: StrictStr
     updated_at: StrictStr
+
+    @field_validator("episode_id")
+    @classmethod
+    def _validate_episode_id(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("episode_id must not be empty or whitespace-only")
+        return value
 
     @field_validator("object_tags")
     @classmethod
@@ -105,7 +112,7 @@ class RetrievedPatch(BaseModel):
 
     model_config = _STRICT_CONFIG
 
-    episode_id: StrictStr
+    episode_id: StrictStr = Field(min_length=1)
     scenario: ScenarioName
     verifier_signal: VerifierSignal
     failed_skill_name: StrictStr
@@ -116,6 +123,21 @@ class RetrievedPatch(BaseModel):
     vec_sim: FiniteFloat
     object_overlap: FiniteFloat
     score: FiniteFloat
+
+    @field_validator("episode_id")
+    @classmethod
+    def _validate_retrieved_episode_id(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("episode_id must not be empty or whitespace-only")
+        return value
+
+
+MEMORY_META_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS memory_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+)
+"""
 
 
 EPISODES_TABLE_SQL = """
@@ -199,7 +221,7 @@ def validate_db_path(db_path: str | Path) -> Path:
     raw = str(db_path).strip()
     if not raw or "\x00" in raw:
         raise ValueError("db_path must be a non-empty path without null bytes")
-    if raw == ":memory:" or raw.startswith("file:"):
+    if raw == ":memory:" or raw.lower().startswith("file:"):
         raise ValueError("db_path must be a local filesystem path (URI / :memory: not allowed)")
 
     path = Path(raw)
@@ -228,11 +250,10 @@ def validate_db_path(db_path: str | Path) -> Path:
         )
     _check_regular_unlinked_file(resolved)
 
-    # Also refuse pre-planted symlinked SQLite sidecar paths.
+    # Also refuse pre-planted symlinked, hard-linked, FIFO, or directory SQLite sidecar paths.
     for suffix in ("-journal", "-wal", "-shm"):
         sidecar = Path(f"{resolved}{suffix}")
-        if sidecar.is_symlink():
-            raise ValueError(f"Refusing symlinked SQLite sidecar file: {sidecar}")
+        _check_regular_unlinked_file(sidecar)
 
     return resolved
 

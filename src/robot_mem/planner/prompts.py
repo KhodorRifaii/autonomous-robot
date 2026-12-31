@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from robot_mem.contracts import SafetyError, SkillResult
-from robot_mem.memory.retriever import estimate_tokens, format_patches_for_prompt
+from robot_mem.memory.recovery import clamp_recovery_patch
+from robot_mem.memory.retriever import format_patches_for_prompt
 from robot_mem.memory.schema import RetrievedPatch
 from robot_mem.sim.safety import (
     DEFAULT_WORKSPACE_BOUNDS,
@@ -96,6 +97,9 @@ def build_user_payload(
     max_patch_tokens: int = 400,
 ) -> str:
     """Serialize compact Scene Graph, bounded history, error feedback, and advisory patches as JSON."""
+    if isinstance(max_patch_tokens, bool) or not isinstance(max_patch_tokens, int) or max_patch_tokens < 1:
+        raise ValueError(f"max_patch_tokens must be an integer >= 1, got {max_patch_tokens!r}")
+
     payload: dict[str, Any] = {
         "instruction": "Return the next valid SkillCall JSON object.",
         "scene_graph": scene_graph,
@@ -106,21 +110,26 @@ def build_user_payload(
         payload["last_error"] = last_error.model_dump()
     if parse_feedback:
         payload["correction_feedback"] = parse_feedback
-    if retrieved_patches:
-        typed_patches = [p for p in retrieved_patches if isinstance(p, RetrievedPatch)]
-        if len(typed_patches) == len(retrieved_patches):
-            formatted = format_patches_for_prompt(typed_patches, max_tokens=max_patch_tokens)
+    if retrieved_patches is not None:
+        if isinstance(retrieved_patches, (str, bytes, Mapping)):
+            raise ValueError("retrieved_patches must be a sequence of RetrievedPatch or patch dicts")
+        validated_patches: list[RetrievedPatch] = []
+        for idx, item in enumerate(retrieved_patches):
+            if isinstance(item, RetrievedPatch):
+                validated = item
+            elif isinstance(item, Mapping):
+                validated = RetrievedPatch.model_validate(dict(item))
+            else:
+                raise ValueError(
+                    f"retrieved_patches[{idx}] must be RetrievedPatch or mapping, got {type(item).__name__}"
+                )
+            clamped_patch = clamp_recovery_patch(validated.recovery_patch)
+            validated_patches.append(
+                validated.model_copy(update={"recovery_patch": clamped_patch})
+            )
+        if validated_patches:
+            formatted = format_patches_for_prompt(validated_patches, max_tokens=max_patch_tokens)
             parsed_patches = json.loads(formatted)
             if parsed_patches:
                 payload["retrieved_patches"] = parsed_patches
-        else:
-            # Enforce the exact same token & <=1400 char cap on raw dict patch lists too.
-            raw_items = [dict(p) for p in retrieved_patches if isinstance(p, dict)]
-            max_chars = min(1400, max(2, max_patch_tokens * 3 + 200))
-            while raw_items:
-                rendered = json.dumps(raw_items, separators=(",", ":"), allow_nan=False)
-                if len(rendered) <= max_chars and estimate_tokens(rendered) <= max_patch_tokens:
-                    payload["retrieved_patches"] = raw_items
-                    break
-                raw_items.pop()
     return json.dumps(payload, separators=(",", ":"), allow_nan=False)
