@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
 from robot_mem.contracts import (
+    ALLOWED_CAMERAS,
+    ALLOWED_TARGET_OBJECTS,
     GoalSpec,
     GraspCall,
     ObjectState,
@@ -21,6 +23,7 @@ from robot_mem.contracts import (
 )
 from robot_mem.sim.env import (
     BIN_POSITION,
+    DEFAULT_CUBE_FRICTION,
     TabletopPickPlaceEnv,
     resolve_perturbation_config,
 )
@@ -101,6 +104,8 @@ class SimAdapter:
         self._record_counter = 0
         self._nudge_fired = False
         self._active_metrics: ExecutionMetrics | None = None
+        self._target_object: str = "red_cube"
+        self._destination: str = "bin"
 
     @property
     def scenario(self) -> ScenarioName:
@@ -127,8 +132,14 @@ class SimAdapter:
         """Number of internal settling physics ticks run during the most recent reset()."""
         return self._env.last_reset_settle_steps
 
-    def reset(self, seed: int = 0) -> SceneState:
-        """Deterministically reset simulation state for ``seed``.
+    def reset(
+        self,
+        seed: int = 0,
+        *,
+        target_object: str = "red_cube",
+        destination: str = "bin",
+    ) -> SceneState:
+        """Deterministically reset simulation state for ``seed`` and active goal.
 
         Internal settling steps execute inside ``reset_seed`` before episode
         counters are zeroed so ``SceneState.sim_steps`` starts cleanly at ``0``
@@ -136,6 +147,24 @@ class SimAdapter:
         """
         if self._closed:
             raise RuntimeError("Cannot reset a closed SimAdapter")
+        if (
+            not isinstance(target_object, str)
+            or target_object not in self._env.scene_objects
+            or not self._env.is_object_movable(target_object)
+        ):
+            raise ValueError(
+                f"Invalid target_object {target_object!r}: must be a movable scene object."
+            )
+        if (
+            not isinstance(destination, str)
+            or destination not in self._env.scene_objects
+            or self._env.is_object_movable(destination)
+        ):
+            raise ValueError(
+                f"Invalid destination {destination!r}: must be a static scene destination."
+            )
+        self._target_object = target_object
+        self._destination = destination
         self._seed = int(seed)
         self._env.reset_seed(self._seed)
         self._step = 0
@@ -199,13 +228,18 @@ class SimAdapter:
             ee_force_norm=self._env.get_ee_force_norm(),
         )
 
-        bin_pos, _ = self._env.get_object_pose("bin")
+        dest_pos, _ = self._env.get_object_pose(self._destination)
         goal = GoalSpec(
-            instruction=_GOAL_INSTRUCTION,
-            target_object="red_cube",
-            destination="bin",
-            destination_xyz=(float(bin_pos[0]), float(bin_pos[1]), float(bin_pos[2])),
-            success=bool(self._env._check_success()),
+            instruction=f"Pick up {self._target_object} and place it inside {self._destination}.",
+            target_object=self._target_object,
+            destination=self._destination,
+            destination_xyz=(float(dest_pos[0]), float(dest_pos[1]), float(dest_pos[2])),
+            success=bool(
+                self._env._check_success(
+                    target_object=self._target_object,
+                    destination=self._destination,
+                )
+            ),
         )
 
         return SceneState(
@@ -218,10 +252,15 @@ class SimAdapter:
             goal=goal,
         )
 
-    def _compute_safe_mid_reach_nudge(self, target_name: str) -> tuple[float, float, float]:
+    def _compute_safe_mid_reach_nudge(
+        self,
+        target_name: str,
+        *,
+        base_delta: tuple[float, float, float] | None = None,
+    ) -> tuple[float, float, float]:
         """Compute workspace-safe nudge delta, flipping X/Y sign if target would exit AABB."""
         cube_pos, _ = self._env.get_object_pose(target_name)
-        dx, dy, dz = self._perturbation.nudge_dxyz
+        dx, dy, dz = base_delta if base_delta is not None else self._perturbation.nudge_dxyz
         bounds = self.safety_gate.workspace_bounds
 
         x_lo, x_hi = bounds["x"]
@@ -418,11 +457,98 @@ class SimAdapter:
         )
         return self.get_scene_state()
 
-    def render_rgb(self, camera: str = "agentview") -> np.ndarray:
-        """Render an upright (H, W, 3) uint8 RGB image from ``camera``."""
+    def inject_live_perturbation(
+        self,
+        kind: Literal["nudge", "slip", "reset_friction"],
+    ) -> dict[str, Any]:
+        """Apply a bounded live perturbation without exposing raw torques or actuator ctrl."""
         if self._closed or not self._initialized:
             raise RuntimeError("SimAdapter is not initialized; call reset() first")
-        return self._env.render_camera_rgb(camera=camera)
+        if not isinstance(kind, str) or kind not in ("nudge", "slip", "reset_friction"):
+            raise ValueError(
+                f"Unsupported live perturbation kind {kind!r}; expected one of "
+                "('nudge', 'slip', 'reset_friction')"
+            )
+
+        if kind == "nudge":
+            chosen: str | None = None
+            if not self._env.is_object_grasped(self._target_object):
+                chosen = self._target_object
+            else:
+                for cand in ALLOWED_TARGET_OBJECTS:
+                    if (
+                        cand in self._env.scene_objects
+                        and self._env.is_object_movable(cand)
+                        and not self._env.is_object_grasped(cand)
+                    ):
+                        chosen = cand
+                        break
+            if chosen is None:
+                return {
+                    "ok": False,
+                    "kind": "nudge",
+                    "target_object": self._target_object,
+                    "detail": "No unheld movable cube available to nudge.",
+                }
+            dxyz = self._compute_safe_mid_reach_nudge(chosen, base_delta=(0.06, 0.0, 0.0))
+            self._env.nudge_object(
+                chosen,
+                dxyz,
+                workspace_bounds=self.safety_gate.workspace_bounds,
+            )
+            return {
+                "ok": True,
+                "kind": "nudge",
+                "target_object": chosen,
+                "detail": (
+                    f"Nudged {chosen} by ({dxyz[0]:+.3f}, {dxyz[1]:+.3f}, {dxyz[2]:+.3f}) m."
+                ),
+            }
+
+        if kind == "slip":
+            fric = tuple(float(v) for v in self._perturbation.slippery_friction)
+            self._env.set_object_friction(self._target_object, fric, priority=1)
+            return {
+                "ok": True,
+                "kind": "slip",
+                "target_object": self._target_object,
+                "detail": f"Lowered {self._target_object} friction to {fric} (priority=1).",
+            }
+
+        # kind == "reset_friction"
+        reset_names: list[str] = []
+        candidates = list(ALLOWED_TARGET_OBJECTS)
+        if self._target_object not in candidates:
+            candidates.append(self._target_object)
+        for name in candidates:
+            if name in self._env.scene_objects and self._env.is_object_movable(name):
+                self._env.set_object_friction(name, DEFAULT_CUBE_FRICTION, priority=0)
+                reset_names.append(name)
+        return {
+            "ok": True,
+            "kind": "reset_friction",
+            "target_object": self._target_object,
+            "detail": f"Restored default friction on {', '.join(reset_names)} (priority=0).",
+        }
+
+    def render_rgb(
+        self,
+        camera: str = "agentview",
+        *,
+        camera_name: str | None = None,
+    ) -> np.ndarray:
+        """Render an upright (H, W, 3) uint8 RGB image from an allowlisted camera."""
+        if self._closed or not self._initialized:
+            raise RuntimeError("SimAdapter is not initialized; call reset() first")
+        effective = camera_name if camera_name is not None else camera
+        if not isinstance(effective, str) or effective not in ALLOWED_CAMERAS:
+            raise ValueError(
+                f"Camera {effective!r} is not in ALLOWED_CAMERAS {ALLOWED_CAMERAS}"
+            )
+        available = tuple(getattr(self._env.sim.model, "camera_names", ()))
+        if available and effective not in available:
+            effective = "agentview"
+        return self._env.render_camera_rgb(camera=effective)
 
     def close(self) -> None:
         """Close MuJoCo and offscreen OpenGL resources cleanly (idempotent)."""

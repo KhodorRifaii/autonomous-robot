@@ -45,8 +45,10 @@ TABLE_FRICTION = (1.0, 5e-3, 1e-4)
 TABLE_OFFSET = (0.0, 0.0, 0.8)
 
 CUBE_HALF_EXTENT = 0.022
+DEFAULT_CUBE_FRICTION = (1.0, 0.005, 0.0001)
 BIN_HALF_EXTENTS = (0.09, 0.09, 0.004)
 BIN_POSITION = (0.0, 0.18, TABLE_OFFSET[2] + BIN_HALF_EXTENTS[2])
+SORT_ZONE_POSITION = (-0.18, 0.16, TABLE_OFFSET[2] + BIN_HALF_EXTENTS[2])
 
 # Strict containment margin: 0.058 + 0.022 * sqrt(2) ~= 0.0891 < 0.09 bin half-extent
 BIN_CONTAINMENT_TOL_XY = 0.058
@@ -261,7 +263,7 @@ class TabletopPickPlaceEnv(ManipulationEnv):
         friction = (
             tuple(float(x) for x in self.cube_friction)
             if self.cube_friction is not None
-            else (1.0, 0.005, 0.0001)
+            else DEFAULT_CUBE_FRICTION
         )
         return BoxObject(
             name="red_cube",
@@ -271,6 +273,61 @@ class TabletopPickPlaceEnv(ManipulationEnv):
             density=300.0,
             rng=self.rng,
         )
+
+    def _build_colored_cube(self, name: str, rgba: list[float]) -> BoxObject:
+        """Build a movable colored tabletop cube with standard physics properties."""
+        friction = (
+            tuple(float(x) for x in self.cube_friction)
+            if self.cube_friction is not None
+            else DEFAULT_CUBE_FRICTION
+        )
+        return BoxObject(
+            name=name,
+            size=[CUBE_HALF_EXTENT, CUBE_HALF_EXTENT, CUBE_HALF_EXTENT],
+            rgba=rgba,
+            friction=friction,
+            density=300.0,
+            rng=self.rng,
+        )
+
+    def _build_blocking_obstacle(self) -> tuple[CompositeObject, tuple[float, float, float]]:
+        """Build the symmetric movable straddling arch obstacle over red_cube."""
+        obs_hx, _, obs_hz = BLOCKING_OBSTACLE_HALF_EXTENTS
+        oy = abs(float(self.perturbation.obstacle_offset_xy[1]))
+        if oy < 0.036:
+            oy = 0.042
+        leg_hy = 0.012
+        roof_hz = 0.010
+        leg_hz = obs_hz - roof_hz
+        roof_hy = oy + leg_hy
+        fric = list(BLOCKING_OBSTACLE_FRICTION)
+        obstacle = CompositeObject(
+            name="obstacle",
+            total_size=[2.0 * obs_hx, 2.0 * roof_hy, 2.0 * obs_hz],
+            geom_types=["box", "box", "box"],
+            geom_locations=[
+                [0.0, oy, -roof_hz],
+                [0.0, -oy, -roof_hz],
+                [0.0, 0.0, obs_hz - roof_hz],
+            ],
+            geom_sizes=[
+                [obs_hx, leg_hy, leg_hz],
+                [obs_hx, leg_hy, leg_hz],
+                [obs_hx, roof_hy, roof_hz],
+            ],
+            geom_rgbas=[
+                [0.32, 0.34, 0.42, 1.0],
+                [0.32, 0.34, 0.42, 1.0],
+                [0.46, 0.50, 0.60, 1.0],
+            ],
+            geom_frictions=[fric, fric, fric],
+            density=BLOCKING_OBSTACLE_DENSITY,
+            solref=(0.03, 1.0),
+            locations_relative_to_center=True,
+            joints="default",
+        )
+        bbox = (2.0 * obs_hx, 2.0 * roof_hy, 2.0 * obs_hz)
+        return obstacle, bbox
 
     def _load_model(self) -> None:
         super()._load_model()
@@ -319,51 +376,52 @@ class TabletopPickPlaceEnv(ManipulationEnv):
             ),
         }
 
+        self.blue_cube: Any | None = None
+        self.green_cube: Any | None = None
+        self.sort_zone_pad: Any | None = None
         self.obstacle: Any | None = None
-        if self.scenario == "blocking_obstacle":
+
+        if self.scenario == "multi_object_clutter":
+            self.blue_cube = self._build_colored_cube("blue_cube", [0.18, 0.35, 0.85, 1.0])
+            self.green_cube = self._build_colored_cube("green_cube", [0.15, 0.72, 0.35, 1.0])
+            self.sort_zone_pad = BoxObject(
+                name="sort_zone",
+                size=list(BIN_HALF_EXTENTS),
+                rgba=[0.90, 0.62, 0.15, 1.0],
+                joints=None,
+                rng=self.rng,
+            )
+            self.sort_zone_pad.get_obj().set(
+                "pos", array_to_string(np.array(SORT_ZONE_POSITION, dtype=np.float64))
+            )
+            self.obstacle, obs_bbox = self._build_blocking_obstacle()
+            mujoco_objects.extend(
+                [self.blue_cube, self.green_cube, self.sort_zone_pad, self.obstacle]
+            )
+            cube_bbox = (
+                2.0 * CUBE_HALF_EXTENT,
+                2.0 * CUBE_HALF_EXTENT,
+                2.0 * CUBE_HALF_EXTENT,
+            )
+            self.scene_objects["blue_cube"] = self.blue_cube
+            self.scene_objects["green_cube"] = self.green_cube
+            self.scene_objects["sort_zone"] = self.sort_zone_pad
+            self.scene_objects["obstacle"] = self.obstacle
+            self.object_bboxes["blue_cube"] = cube_bbox
+            self.object_bboxes["green_cube"] = cube_bbox
+            self.object_bboxes["sort_zone"] = (
+                2.0 * BIN_HALF_EXTENTS[0],
+                2.0 * BIN_HALF_EXTENTS[1],
+                2.0 * BIN_HALF_EXTENTS[2],
+            )
+            self.object_bboxes["obstacle"] = obs_bbox
+        elif self.scenario == "blocking_obstacle":
             # Symmetric movable bridge/arch centered at local (0, 0): legs at +/-oy straddle
             # red_cube cleanly, flat roof at y=0 overhangs red_cube so pos_xyz == COM in XY.
-            obs_hx, _, obs_hz = BLOCKING_OBSTACLE_HALF_EXTENTS
-            oy = abs(float(self.perturbation.obstacle_offset_xy[1]))
-            if oy < 0.036:
-                oy = 0.042
-            leg_hy = 0.012
-            roof_hz = 0.010
-            leg_hz = obs_hz - roof_hz
-            roof_hy = oy + leg_hy
-            fric = list(BLOCKING_OBSTACLE_FRICTION)
-            self.obstacle = CompositeObject(
-                name="obstacle",
-                total_size=[2.0 * obs_hx, 2.0 * roof_hy, 2.0 * obs_hz],
-                geom_types=["box", "box", "box"],
-                geom_locations=[
-                    [0.0, oy, -roof_hz],
-                    [0.0, -oy, -roof_hz],
-                    [0.0, 0.0, obs_hz - roof_hz],
-                ],
-                geom_sizes=[
-                    [obs_hx, leg_hy, leg_hz],
-                    [obs_hx, leg_hy, leg_hz],
-                    [obs_hx, roof_hy, roof_hz],
-                ],
-                geom_rgbas=[
-                    [0.32, 0.34, 0.42, 1.0],
-                    [0.32, 0.34, 0.42, 1.0],
-                    [0.46, 0.50, 0.60, 1.0],
-                ],
-                geom_frictions=[fric, fric, fric],
-                density=BLOCKING_OBSTACLE_DENSITY,
-                solref=(0.03, 1.0),
-                locations_relative_to_center=True,
-                joints="default",
-            )
+            self.obstacle, obs_bbox = self._build_blocking_obstacle()
             mujoco_objects.append(self.obstacle)
             self.scene_objects["obstacle"] = self.obstacle
-            self.object_bboxes["obstacle"] = (
-                2.0 * obs_hx,
-                2.0 * roof_hy,
-                2.0 * obs_hz,
-            )
+            self.object_bboxes["obstacle"] = obs_bbox
         elif self.enable_obstacle:
             self.obstacle = BoxObject(
                 name="obstacle",
@@ -381,21 +439,24 @@ class TabletopPickPlaceEnv(ManipulationEnv):
                 2.0 * OBSTACLE_HALF_EXTENTS[2],
             )
 
-        cube_x_range = [-0.08, 0.08]
-        cube_y_range = [0.04, 0.16] if self.scenario == "swapped_layout" else [-0.14, -0.02]
-        self.placement_initializer = UniformRandomSampler(
-            name="RedCubeSampler",
-            mujoco_objects=self.red_cube,
-            x_range=cube_x_range,
-            y_range=cube_y_range,
-            rotation=[-0.35, 0.35],
-            rotation_axis="z",
-            ensure_object_boundary_in_range=False,
-            ensure_valid_placement=True,
-            reference_pos=self.table_offset,
-            z_offset=0.002,
-            rng=self.rng,
-        )
+        if self.scenario == "multi_object_clutter":
+            self.placement_initializer = None
+        else:
+            cube_x_range = [-0.08, 0.08]
+            cube_y_range = [0.04, 0.16] if self.scenario == "swapped_layout" else [-0.14, -0.02]
+            self.placement_initializer = UniformRandomSampler(
+                name="RedCubeSampler",
+                mujoco_objects=self.red_cube,
+                x_range=cube_x_range,
+                y_range=cube_y_range,
+                rotation=[-0.35, 0.35],
+                rotation_axis="z",
+                ensure_object_boundary_in_range=False,
+                ensure_valid_placement=True,
+                reference_pos=self.table_offset,
+                z_offset=0.002,
+                rng=self.rng,
+            )
 
         self.model = ManipulationTask(
             mujoco_arena=mujoco_arena,
@@ -472,7 +533,65 @@ class TabletopPickPlaceEnv(ManipulationEnv):
 
     def _reset_internal(self) -> None:
         super()._reset_internal()
-        if not self.deterministic_reset and self.placement_initializer is not None:
+        if not self.deterministic_reset and self.scenario == "multi_object_clutter":
+            table_z = float(self.table_offset[2])
+            cube_z = table_z + CUBE_HALF_EXTENT + 0.002
+
+            def _z_quat_wxyz(yaw_rad: float) -> np.ndarray:
+                return np.array(
+                    [math.cos(0.5 * yaw_rad), 0.0, 0.0, math.sin(0.5 * yaw_rad)],
+                    dtype=np.float64,
+                )
+
+            red_pos = np.array(
+                [
+                    float(self.rng.uniform(-0.03, 0.03)),
+                    float(self.rng.uniform(-0.15, -0.12)),
+                    cube_z,
+                ],
+                dtype=np.float64,
+            )
+            red_quat = _z_quat_wxyz(float(self.rng.uniform(-0.35, 0.35)))
+            self.sim.data.set_joint_qpos(
+                self.red_cube.joints[0], np.concatenate([red_pos, red_quat])
+            )
+
+            if self.blue_cube is not None and self.blue_cube.joints:
+                blue_pos = np.array(
+                    [
+                        float(self.rng.uniform(-0.14, -0.10)),
+                        float(self.rng.uniform(-0.04, -0.02)),
+                        cube_z,
+                    ],
+                    dtype=np.float64,
+                )
+                blue_quat = _z_quat_wxyz(float(self.rng.uniform(-0.35, 0.35)))
+                self.sim.data.set_joint_qpos(
+                    self.blue_cube.joints[0], np.concatenate([blue_pos, blue_quat])
+                )
+
+            if self.green_cube is not None and self.green_cube.joints:
+                green_pos = np.array(
+                    [
+                        float(self.rng.uniform(0.10, 0.14)),
+                        float(self.rng.uniform(-0.04, -0.02)),
+                        cube_z,
+                    ],
+                    dtype=np.float64,
+                )
+                green_quat = _z_quat_wxyz(float(self.rng.uniform(-0.35, 0.35)))
+                self.sim.data.set_joint_qpos(
+                    self.green_cube.joints[0], np.concatenate([green_pos, green_quat])
+                )
+
+            if self.obstacle is not None and self.obstacle.joints:
+                obs_pos = self._compute_blocking_obstacle_pos(red_pos)
+                obs_quat_wxyz = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+                self.sim.data.set_joint_qpos(
+                    self.obstacle.joints[0],
+                    np.concatenate([obs_pos, obs_quat_wxyz]),
+                )
+        elif not self.deterministic_reset and self.placement_initializer is not None:
             self.placement_initializer.rng = self.rng
             placements = self.placement_initializer.sample()
             cube_pos_placed: np.ndarray | None = None
@@ -697,6 +816,51 @@ class TabletopPickPlaceEnv(ManipulationEnv):
         self.sim.forward()
         self.sync_viewer()
 
+    def set_object_friction(
+        self,
+        name: str,
+        friction: tuple[float, float, float],
+        *,
+        priority: int,
+    ) -> None:
+        """Update contact geom friction and priority on a movable scene object fail-closed."""
+        if not isinstance(name, str) or name not in self.scene_objects:
+            raise ValueError(f"Unknown scene object: {name!r}")
+        if not self.is_object_movable(name):
+            raise ValueError(f"Object {name!r} is static/immovable and cannot change friction")
+
+        if isinstance(priority, (bool, np.bool_)) or not isinstance(priority, numbers.Integral):
+            raise ValueError(f"priority must be 0 or 1, got {type(priority).__name__}")
+        prio_int = int(priority)
+        if prio_int not in (0, 1):
+            raise ValueError(f"priority must be 0 or 1, got {prio_int}")
+
+        if not isinstance(friction, (tuple, list, np.ndarray)) or len(friction) != 3:
+            raise ValueError("friction must be a 3-element sequence of positive finite floats")
+        fric_vals: list[float] = []
+        for elem in friction:
+            if isinstance(elem, (bool, np.bool_)) or not isinstance(elem, numbers.Real):
+                raise ValueError(
+                    f"friction elements must be positive finite numbers, got {type(elem).__name__}"
+                )
+            try:
+                val = float(elem)
+            except (OverflowError, TypeError, ValueError) as exc:
+                raise ValueError(f"friction element cannot be converted to float: {exc}") from exc
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"friction elements must be strictly positive and finite, got {val}")
+            fric_vals.append(val)
+
+        fric_arr = np.array(fric_vals, dtype=np.float64)
+        obj = self.scene_objects[name]
+        mj_model = self.sim.model._model
+        for geom_name in obj.contact_geoms:
+            gid = self.sim.model.geom_name2id(geom_name)
+            mj_model.geom_friction[gid] = fric_arr
+            mj_model.geom_priority[gid] = prio_int
+        self.sim.forward()
+        self.sync_viewer()
+
     def render_camera_rgb(
         self,
         camera: str = "agentview",
@@ -725,19 +889,26 @@ class TabletopPickPlaceEnv(ManipulationEnv):
                 self._passive_viewer = None
         super().close()
 
-    def _check_success(self) -> bool:
-        """Return True iff red_cube rests strictly inside the bin zone and is not held."""
-        if self.is_object_grasped("red_cube"):
+    def _check_success(
+        self,
+        target_object: str = "red_cube",
+        destination: str = "bin",
+    ) -> bool:
+        """Return True iff target_object rests strictly inside destination and is not held."""
+        if target_object not in self.scene_objects or destination not in self.scene_objects:
             return False
-        cube_pos, _ = self.get_object_pose("red_cube")
-        bin_pos, _ = self.get_object_pose("bin")
-        dx = abs(float(cube_pos[0] - bin_pos[0]))
-        dy = abs(float(cube_pos[1] - bin_pos[1]))
-        table_z = float(self.table_offset[2])
-        speed = float(np.linalg.norm(self.get_object_linvel("red_cube")))
+        if self.is_object_grasped(target_object):
+            return False
+        cube_pos, _ = self.get_object_pose(target_object)
+        dest_pos, _ = self.get_object_pose(destination)
+        dest_bbox = self.object_bboxes[destination]
+        dest_top_z = float(dest_pos[2]) + 0.5 * float(dest_bbox[2])
+        dx = abs(float(cube_pos[0] - dest_pos[0]))
+        dy = abs(float(cube_pos[1] - dest_pos[1]))
+        speed = float(np.linalg.norm(self.get_object_linvel(target_object)))
         return (
             dx <= BIN_CONTAINMENT_TOL_XY
             and dy <= BIN_CONTAINMENT_TOL_XY
-            and table_z <= float(cube_pos[2]) <= table_z + 0.055
+            and (dest_top_z - 0.008) <= float(cube_pos[2]) <= (dest_top_z + 0.047)
             and speed < 0.05
         )

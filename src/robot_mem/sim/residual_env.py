@@ -36,7 +36,6 @@ from robot_mem.contracts import (
     SceneState,
     SkillCall,
 )
-from robot_mem.planner.scene_graph import build_scene_graph
 from robot_mem.sim.adapter import SimAdapter
 from robot_mem.sim.safety import (
     ALLOWED_SKILLS,
@@ -366,7 +365,12 @@ def extract_residual_obs(
         )
     step_idx = _validate_non_bool_int(step_index, field_name="step_index")
     max_s = _validate_non_bool_int(max_steps, field_name="max_steps")
-    sg = build_scene_graph(state) if scene_graph is None else scene_graph
+    if scene_graph is None:
+        from robot_mem.planner.scene_graph import build_scene_graph
+
+        sg = build_scene_graph(state)
+    else:
+        sg = scene_graph
 
     obs = np.zeros(RESIDUAL_OBS_DIM, dtype=np.float64)
 
@@ -669,7 +673,12 @@ def nominal_skill_for_state(
             f"scene_graph must be a dict or None, got {type(scene_graph).__name__}"
         )
 
-    sg = build_scene_graph(state) if scene_graph is None else scene_graph
+    if scene_graph is None:
+        from robot_mem.planner.scene_graph import build_scene_graph
+
+        sg = build_scene_graph(state)
+    else:
+        sg = scene_graph
     target_name = state.goal.target_object
     destination = state.goal.destination
 
@@ -882,6 +891,8 @@ class ResidualSkillEnv(gymnasium.Env[np.ndarray, np.ndarray]):
 
         adapter = self._ensure_adapter(active_scenario)
         state = adapter.reset(seed=active_seed)
+        from robot_mem.planner.scene_graph import build_scene_graph
+
         scene_graph = build_scene_graph(state)
 
         self._active_seed = active_seed
@@ -928,6 +939,8 @@ class ResidualSkillEnv(gymnasium.Env[np.ndarray, np.ndarray]):
 
         self._step_count += 1
         self._state = result.state_after
+        from robot_mem.planner.scene_graph import build_scene_graph
+
         self._scene_graph = build_scene_graph(self._state)
         self._last_verifier_signal = str(result.verifier_signal)
 

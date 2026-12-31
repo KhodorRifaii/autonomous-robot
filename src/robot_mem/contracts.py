@@ -102,7 +102,12 @@ ScenarioName = Literal[
     "mid_reach_nudge",
     "slippery_grasp",
     "swapped_layout",
+    "multi_object_clutter",
 ]
+
+ALLOWED_TARGET_OBJECTS: tuple[str, ...] = ("red_cube", "blue_cube", "green_cube")
+ALLOWED_DESTINATIONS: tuple[str, ...] = ("bin", "sort_zone")
+ALLOWED_CAMERAS: tuple[str, ...] = ("agentview", "frontview", "robot0_eye_in_hand")
 
 VERIFIER_SIGNALS: tuple[str, ...] = (
     "ok",
