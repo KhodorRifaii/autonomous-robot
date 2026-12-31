@@ -27,6 +27,7 @@ import base64
 import io
 import json
 import logging
+import math
 import multiprocessing as mp
 import os
 import re
@@ -38,13 +39,16 @@ import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import numpy as np
-from fastapi import FastAPI, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
@@ -74,10 +78,15 @@ from robot_mem.memory.recovery import (
     skill_applied_patch,
 )
 from robot_mem.memory.retriever import extract_spatial_relations
-from robot_mem.memory.schema import RetrievedPatch
+from robot_mem.memory.schema import EpisodeMemoryRecord, FailureDiagnosis, RetrievedPatch
 from robot_mem.planner.providers import MockPlannerProvider, parse_nl_goal
 from robot_mem.planner.scene_graph import build_scene_graph
-from robot_mem.planner.system2 import PlannerError, System2Planner
+from robot_mem.planner.system2 import (
+    PlannerError,
+    System2Planner,
+    _sanitize_utf8_str,
+    _sanitize_utf8_value,
+)
 from robot_mem.sim import SimAdapter
 from robot_mem.sim.safety import SafetyGate
 
@@ -164,6 +173,18 @@ class SafetyTelemetry(BaseModel):
     zero_raw_torque_locked: bool = True
 
 
+class DiagnosisRecord(BaseModel):
+    model_config = _STRICT_CONFIG
+
+    failure_stage: str
+    root_cause: str
+    verifier_signal: str
+    patch_id: str
+    patch_type: str
+    param_delta: dict[str, float]
+    symbolic_prefix: list[dict[str, Any]]
+
+
 class StepRecord(BaseModel):
     model_config = _STRICT_CONFIG
 
@@ -178,6 +199,8 @@ class StepRecord(BaseModel):
     safety_error: dict[str, Any] | None = None
     diagnosis: dict[str, Any] | None = None
     reused_patch_ids: list[str] = Field(default_factory=list)
+    provider_meta: dict[str, Any] = Field(default_factory=dict)
+    residual_applied: bool = False
 
 
 class StateResponse(BaseModel):
@@ -241,6 +264,64 @@ class MemoryItem(BaseModel):
     updated_at: str
 
 
+def _serialize_diagnosis(diag: FailureDiagnosis) -> dict[str, Any]:
+    patch = diag.candidate_patch
+    return DiagnosisRecord(
+        failure_stage=str(diag.failure_stage),
+        root_cause=str(diag.root_cause),
+        verifier_signal=str(diag.verifier_signal),
+        patch_id=str(patch.patch_id),
+        patch_type=str(patch.patch_type),
+        param_delta={str(k): float(v) for k, v in patch.param_delta.items()},
+        symbolic_prefix=[dict(step) for step in patch.symbolic_prefix],
+    ).model_dump()
+
+
+def _serialize_memory_item(
+    record_or_patch: EpisodeMemoryRecord | RetrievedPatch,
+    *,
+    updated_at: str = "",
+) -> dict[str, Any]:
+    patch = record_or_patch.recovery_patch
+    resolved_updated = (
+        record_or_patch.updated_at
+        if isinstance(record_or_patch, EpisodeMemoryRecord)
+        else updated_at
+    )
+    return MemoryItem(
+        episode_id=record_or_patch.episode_id,
+        scenario=record_or_patch.scenario,
+        verifier_signal=str(record_or_patch.verifier_signal),
+        failed_skill_name=record_or_patch.failed_skill_name,
+        root_cause=record_or_patch.root_cause,
+        patch_id=patch.patch_id,
+        patch_type=patch.patch_type,
+        param_delta={str(k): float(v) for k, v in patch.param_delta.items()},
+        symbolic_prefix=[dict(step) for step in patch.symbolic_prefix],
+        uses=int(record_or_patch.uses),
+        success_rate_on_reuse=float(record_or_patch.success_rate_on_reuse),
+        updated_at=resolved_updated,
+    ).model_dump()
+
+
+def _sanitize_json_safe(value: Any) -> Any:
+    """Recursively sanitize lone surrogates and non-finite floats for safe JSON encoding."""
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, str):
+        return _sanitize_utf8_str(value)
+    if isinstance(value, dict):
+        return {
+            (_sanitize_utf8_str(k) if isinstance(k, str) else str(k)): _sanitize_json_safe(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_safe(item) for item in value]
+    return _sanitize_utf8_str(str(value))
+
+
 # ---------------------------------------------------------------------------
 # Security Helpers & Pure ASGI Middleware
 # ---------------------------------------------------------------------------
@@ -251,6 +332,9 @@ def _allowed_hosts_for_port(port: int, *, allow_testserver: bool) -> frozenset[s
         f"127.0.0.1:{port}",
         f"localhost:{port}",
         f"[::1]:{port}",
+        "127.0.0.1:5173",
+        "localhost:5173",
+        "[::1]:5173",
     }
     if port in (80, 443):
         hosts.update({"127.0.0.1", "localhost", "[::1]"})
@@ -315,12 +399,18 @@ def _is_allowed_referer(raw_referer: str | None, *, active_port: int) -> bool:
     return effective_port in {active_port, 5173}
 
 
-def _get_header(scope: dict[str, Any], name: bytes) -> str | None:
+def _get_headers(scope: dict[str, Any], name: bytes) -> list[str]:
     target = name.lower()
-    for k, v in scope.get("headers", ()):
-        if k.lower() == target:
-            return v.decode("latin-1").strip()
-    return None
+    return [
+        v.decode("latin-1").strip()
+        for k, v in scope.get("headers", ())
+        if k.lower() == target
+    ]
+
+
+def _get_header(scope: dict[str, Any], name: bytes) -> str | None:
+    values = _get_headers(scope, name)
+    return values[0] if values else None
 
 
 async def _send_json_error(
@@ -370,7 +460,14 @@ class LocalhostSecurityMiddleware:
             await self.app(scope, receive, send)
             return
 
-        host = (_get_header(scope, b"host") or "").lower()
+        host_vals = _get_headers(scope, b"host")
+        if len(host_vals) != 1:
+            if scope_type == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+            else:
+                await _send_json_error(send, 421, "Disallowed Host header")
+            return
+        host = host_vals[0].lower()
         if not host or host not in self.allowed_hosts:
             if scope_type == "websocket":
                 await send({"type": "websocket.close", "code": 1008})
@@ -379,8 +476,10 @@ class LocalhostSecurityMiddleware:
             return
 
         if scope_type == "websocket":
-            origin = _get_header(scope, b"origin")
-            if not _is_allowed_origin(origin, active_port=self.active_port):
+            origin_vals = _get_headers(scope, b"origin")
+            if len(origin_vals) != 1 or not _is_allowed_origin(
+                origin_vals[0], active_port=self.active_port
+            ):
                 await send({"type": "websocket.close", "code": 1008})
                 return
             await self.app(scope, receive, send)
@@ -388,13 +487,25 @@ class LocalhostSecurityMiddleware:
 
         method = str(scope.get("method", "GET")).upper()
         if method == "POST":
-            sec_fetch_site = _get_header(scope, b"sec-fetch-site")
-            if sec_fetch_site is not None and sec_fetch_site.lower() not in _ALLOWED_SEC_FETCH_SITES:
+            sfs_vals = _get_headers(scope, b"sec-fetch-site")
+            if len(sfs_vals) > 1 or (
+                sfs_vals and sfs_vals[0].lower() not in _ALLOWED_SEC_FETCH_SITES
+            ):
                 await _send_json_error(send, 403, "Disallowed Sec-Fetch-Site header")
                 return
 
-            origin = _get_header(scope, b"origin")
-            referer = _get_header(scope, b"referer")
+            origin_vals = _get_headers(scope, b"origin")
+            if len(origin_vals) > 1:
+                await _send_json_error(send, 403, "Disallowed Origin header")
+                return
+
+            referer_vals = _get_headers(scope, b"referer")
+            if len(referer_vals) > 1:
+                await _send_json_error(send, 403, "Disallowed Referer header")
+                return
+
+            origin = origin_vals[0] if origin_vals else None
+            referer = referer_vals[0] if referer_vals else None
             if origin is not None:
                 if not _is_allowed_origin(origin, active_port=self.active_port):
                     await _send_json_error(send, 403, "Disallowed Origin header")
@@ -404,6 +515,12 @@ class LocalhostSecurityMiddleware:
                     await _send_json_error(send, 403, "Disallowed Referer header")
                     return
 
+            ct_vals = _get_headers(scope, b"content-type")
+            if len(ct_vals) > 1:
+                await _send_json_error(send, 415, "Duplicate Content-Type header")
+                return
+            ct_raw = ct_vals[0] if ct_vals else None
+
             content_length_raw = _get_header(scope, b"content-length")
             transfer_encoding = _get_header(scope, b"transfer-encoding")
             has_body = bool(transfer_encoding) or (
@@ -412,10 +529,9 @@ class LocalhostSecurityMiddleware:
                 and int(content_length_raw) > 0
             )
             path = str(scope.get("path", ""))
-            requires_json = has_body or path in ("/api/command", "/api/perturb")
+            requires_json = has_body or ct_raw is not None or path in ("/api/command", "/api/perturb")
             if requires_json:
-                ct = _get_header(scope, b"content-type") or ""
-                media_type = ct.split(";", 1)[0].strip().lower()
+                media_type = (ct_raw or "").split(";", 1)[0].strip().lower()
                 if media_type != "application/json":
                     await _send_json_error(
                         send, 415, "Content-Type must be application/json"
@@ -923,35 +1039,21 @@ class _StudioRuntime:
             records = store.list_verified_candidates()
             items: list[dict[str, Any]] = []
             for rec in records:
-                patch = rec.recovery_patch
-                item = MemoryItem(
-                    episode_id=rec.episode_id,
-                    scenario=rec.scenario,
-                    verifier_signal=rec.verifier_signal,
-                    failed_skill_name=rec.failed_skill_name,
-                    root_cause=rec.root_cause,
-                    patch_id=patch.patch_id,
-                    patch_type=patch.patch_type,
-                    param_delta={k: float(v) for k, v in patch.param_delta.items()},
-                    symbolic_prefix=list(patch.symbolic_prefix),
-                    uses=int(rec.uses),
-                    success_rate_on_reuse=float(rec.success_rate_on_reuse),
-                    updated_at=rec.updated_at,
-                )
+                item = _serialize_memory_item(rec)
                 if q:
                     hay = " ".join(
                         (
-                            item.episode_id,
-                            item.scenario,
-                            item.verifier_signal,
-                            item.failed_skill_name,
-                            item.root_cause,
-                            item.patch_id,
+                            item["episode_id"],
+                            item["scenario"],
+                            item["verifier_signal"],
+                            item["failed_skill_name"],
+                            item["root_cause"],
+                            item["patch_id"],
                         )
                     ).lower()
                     if q not in hay:
                         continue
-                items.append(item.model_dump())
+                items.append(item)
             return items
 
         patches = await self._run_db(_query)
@@ -1031,19 +1133,29 @@ class _StudioRuntime:
                 state = SceneState.model_validate(st_dict)
 
                 proactive_patches: list[RetrievedPatch] = []
+                updated_at_map: dict[str, str] = {}
                 if use_memory and not state.goal.success:
                     init_sg = build_scene_graph(state)
 
-                    def _proactive() -> list[RetrievedPatch]:
+                    def _proactive() -> tuple[list[RetrievedPatch], dict[str, str]]:
                         store = self._ensure_store_sync()
-                        return MemoryRetriever(store).retrieve(
+                        patches_found = MemoryRetriever(store).retrieve(
                             init_sg,
                             scenario=self.scenario,
                             top_k=3,
                         )
+                        ts_map = {
+                            rec.episode_id: rec.updated_at
+                            for rec in store.list_verified_candidates(scenario=self.scenario)
+                        }
+                        return patches_found, ts_map
 
-                    proactive_patches = await self._run_db(_proactive)
-                self.retrieved_patches = [p.model_dump() for p in proactive_patches]
+                    proactive_patches, ts_map = await self._run_db(_proactive)
+                    updated_at_map.update(ts_map)
+                self.retrieved_patches = [
+                    _serialize_memory_item(p, updated_at=updated_at_map.get(p.episode_id, ""))
+                    for p in proactive_patches
+                ]
                 init_snap = self._make_snapshot(state, init_jpeg, running=True)
                 await self.broadcast("state", init_snap.model_dump())
 
@@ -1076,7 +1188,7 @@ class _StudioRuntime:
                         break
 
                     try:
-                        skill_call, _meta = await planner.plan_next(
+                        skill_call, raw_meta = await planner.plan_next(
                             state,
                             history,
                             last_error=last_error,
@@ -1087,6 +1199,8 @@ class _StudioRuntime:
                         await self.broadcast("error", {"detail": episode_error})
                         break
 
+                    step_meta = _sanitize_utf8_value(raw_meta) if raw_meta else {}
+
                     for p in active_patches:
                         if p.episode_id in retrieved_patch_map and p.episode_id not in shown_patch_ids:
                             shown_patch_ids.append(p.episode_id)
@@ -1094,6 +1208,7 @@ class _StudioRuntime:
                     base_call_dict = skill_call.model_dump()
                     sg_before = build_scene_graph(state)
                     call_to_run = skill_call
+                    step_residual_applied = False
                     if use_residual and self._residual_policy is not None:
                         try:
                             call_to_run = self._residual_policy.refine_skill_call(
@@ -1106,6 +1221,7 @@ class _StudioRuntime:
                                 safety_gate=self._safety_gate,
                             )
                             residual_applied_steps += 1
+                            step_residual_applied = True
                         except ValueError:
                             pass
 
@@ -1173,17 +1289,23 @@ class _StudioRuntime:
                         post_sg = build_scene_graph(result.state_after)
                         recovered: list[RetrievedPatch] = []
                         if use_memory:
-                            def _reactive_retrieve() -> list[RetrievedPatch]:
+                            def _reactive_retrieve() -> tuple[list[RetrievedPatch], dict[str, str]]:
                                 store = self._ensure_store_sync()
-                                return MemoryRetriever(store).retrieve(
+                                found = MemoryRetriever(store).retrieve(
                                     post_sg,
                                     scenario=self.scenario,
                                     skill_name=call_to_run.skill,
                                     verifier_signal=sig,
                                     top_k=3,
                                 )
+                                ts_map = {
+                                    rec.episode_id: rec.updated_at
+                                    for rec in store.list_verified_candidates(scenario=self.scenario)
+                                }
+                                return found, ts_map
 
-                            cands = await self._run_db(_reactive_retrieve)
+                            cands, reactive_ts_map = await self._run_db(_reactive_retrieve)
+                            updated_at_map.update(reactive_ts_map)
                             recovered = [
                                 c for c in cands if c.episode_id not in failed_reused_ids
                             ]
@@ -1201,8 +1323,11 @@ class _StudioRuntime:
                                 safety_error=result.safety_error,
                             )
                             if diag is not None:
-                                step_diag = diag.model_dump()
+                                step_diag = _serialize_diagnosis(diag)
                                 self.last_diagnosis = step_diag
+                                updated_at_map[diag.candidate_patch.patch_id] = (
+                                    datetime.now(timezone.utc).isoformat()
+                                )
                                 pending_consolidations.append(
                                     PendingConsolidation(
                                         scenario=self.scenario,
@@ -1231,7 +1356,10 @@ class _StudioRuntime:
                                     )
                                 ]
 
-                    self.retrieved_patches = [p.model_dump() for p in active_patches]
+                    self.retrieved_patches = [
+                        _serialize_memory_item(p, updated_at=updated_at_map.get(p.episode_id, ""))
+                        for p in active_patches
+                    ]
                     step_rec = StepRecord(
                         step_index=step_idx,
                         skill_call=call_dict,
@@ -1248,6 +1376,8 @@ class _StudioRuntime:
                         ),
                         diagnosis=step_diag,
                         reused_patch_ids=list(shown_patch_ids),
+                        provider_meta=step_meta,
+                        residual_applied=step_residual_applied,
                     )
                     self.steps.append(step_rec)
                     step_snap = self._make_snapshot(
@@ -1353,13 +1483,26 @@ class _StudioRuntime:
                     if req.scenarios
                     else ("blocking_obstacle", "slippery_grasp", "mid_reach_nudge", "swapped_layout")
                 )
-                await self._run_sim(
-                    _proc_run_ablation,
-                    str(self.ablation_dir),
-                    scenarios,
-                    req.trials,
-                    req.train_timesteps,
-                )
+                if self._sim_mode == "main_thread":
+                    await run_phase3_ablation(
+                        output_dir=self.ablation_dir,
+                        scenarios=scenarios,
+                        trials=req.trials,
+                        train_timesteps=req.train_timesteps,
+                        rl_device="cpu",
+                        train_seed_start=1000,
+                        plot_dir=self.ablation_dir,
+                        root_dir=self.ablation_dir,
+                        generate_plots=True,
+                    )
+                else:
+                    await self._run_sim(
+                        _proc_run_ablation,
+                        str(self.ablation_dir),
+                        scenarios,
+                        req.trials,
+                        req.train_timesteps,
+                    )
             finally:
                 self._busy = False
 
@@ -1424,6 +1567,17 @@ def create_studio_app(
         version=STUDIO_VERSION,
         lifespan=lifespan,
     )
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_exception_handler(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        stripped = [
+            {k: v for k, v in err.items() if k != "input"} if isinstance(err, dict) else err
+            for err in exc.errors()
+        ]
+        safe_errors = _sanitize_json_safe(stripped)
+        return JSONResponse(status_code=422, content={"detail": safe_errors})
 
     # CORSMiddleware first, then LocalhostSecurityMiddleware outermost
     app.add_middleware(
@@ -1503,8 +1657,8 @@ def create_studio_app(
 
     @app.websocket("/ws/live")
     async def ws_live(websocket: WebSocket) -> None:
-        origin = websocket.headers.get("origin")
-        if not _is_allowed_origin(origin, active_port=port):
+        origins = websocket.headers.getlist("origin")
+        if len(origins) != 1 or not _is_allowed_origin(origins[0], active_port=port):
             await websocket.close(code=1008)
             return
         await websocket.accept()

@@ -586,3 +586,496 @@ def test_studio_security_host_origin_ws_and_artifacts(tmp_path: Path) -> None:
             msg = ws.receive_json()
             assert msg["type"] == "state"
             assert msg["payload"]["scenario"] == "clean"
+
+
+# ---------------------------------------------------------------------------
+# Phase 4B Round-2 Regression Tests (Rami 1-6 + Ultron 1-3)
+# ---------------------------------------------------------------------------
+
+
+def test_studio_run_ablation_main_thread_mode(tmp_path: Path) -> None:
+    from robot_mem.studio.server import AblationRunRequest, _StudioRuntime
+
+    async def _exercise() -> dict[str, Any]:
+        runtime = _StudioRuntime(
+            default_scenario="blocking_obstacle",
+            db_path=tmp_path / "ablation_mem.db",
+            ablation_dir=tmp_path / "ablation_out",
+        )
+        await runtime.startup()
+        try:
+            runtime._sim_mode = "main_thread"
+            return await runtime.run_ablation(
+                AblationRunRequest(
+                    trials=1,
+                    train_timesteps=64,
+                    scenarios=["blocking_obstacle"],
+                )
+            )
+        finally:
+            await runtime.shutdown()
+
+    status = asyncio.run(_exercise())
+    assert status["available"] is True
+    assert status["summary"]["trials_per_scenario"] == 1
+    assert "ablation_success_rate.png" in status["artifact_urls"].get("success_rate_png", "")
+
+
+def test_studio_diagnosis_flattened_in_step_and_state(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from robot_mem.studio.server import create_studio_app
+
+    app = create_studio_app(
+        port=8765,
+        default_scenario="blocking_obstacle",
+        db_path=tmp_path / "diag_mem.db",
+        ablation_dir=tmp_path / "ablation",
+        allow_testserver=True,
+    )
+    headers = _studio_headers(8765)
+    expected_keys = {
+        "failure_stage",
+        "root_cause",
+        "verifier_signal",
+        "patch_id",
+        "patch_type",
+        "param_delta",
+        "symbolic_prefix",
+    }
+
+    with TestClient(app) as client:
+        r_cmd = client.post(
+            "/api/command",
+            headers=headers,
+            json={
+                "instruction": "Pick up red_cube and place it inside bin.",
+                "arm": "arm1",
+                "scenario": "blocking_obstacle",
+                "max_steps": 6,
+            },
+        )
+        assert r_cmd.status_code == 200
+        cmd = r_cmd.json()
+        diag_steps = [s for s in cmd["steps"] if s["diagnosis"] is not None]
+        assert diag_steps, "Expected at least one diagnosed failure step in blocking_obstacle"
+        step_diag = diag_steps[-1]["diagnosis"]
+        assert "candidate_patch" not in step_diag
+        assert set(step_diag.keys()) == expected_keys
+        assert cmd["state"]["last_diagnosis"] == step_diag
+
+        r_state = client.get("/api/state", headers={"Host": "127.0.0.1:8765"})
+        assert r_state.status_code == 200
+        assert r_state.json()["last_diagnosis"] == step_diag
+
+
+def test_studio_retrieved_patches_emit_flat_memory_items(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from robot_mem.studio.server import create_studio_app
+
+    app = create_studio_app(
+        port=8765,
+        default_scenario="blocking_obstacle",
+        db_path=tmp_path / "ret_mem.db",
+        ablation_dir=tmp_path / "ablation",
+        allow_testserver=True,
+    )
+    headers = _studio_headers(8765)
+    expected_keys = {
+        "episode_id",
+        "scenario",
+        "verifier_signal",
+        "failed_skill_name",
+        "root_cause",
+        "patch_id",
+        "patch_type",
+        "param_delta",
+        "symbolic_prefix",
+        "uses",
+        "success_rate_on_reuse",
+        "updated_at",
+    }
+
+    with TestClient(app) as client:
+        r1 = client.post(
+            "/api/command",
+            headers=headers,
+            json={
+                "instruction": "Pick up red_cube and place it inside bin.",
+                "arm": "arm2",
+                "scenario": "blocking_obstacle",
+                "max_steps": 8,
+            },
+        )
+        assert r1.status_code == 200
+        assert r1.json()["task_success"] is True
+
+        r2 = client.post(
+            "/api/command",
+            headers=headers,
+            json={
+                "instruction": "Pick up red_cube and place it inside bin.",
+                "arm": "arm2",
+                "scenario": "blocking_obstacle",
+                "max_steps": 8,
+            },
+        )
+        assert r2.status_code == 200
+        cmd2 = r2.json()
+        patches = cmd2["state"]["retrieved_patches"]
+        assert len(patches) >= 1
+        for item in patches:
+            assert "recovery_patch" not in item
+            assert set(item.keys()) == expected_keys
+            assert isinstance(item["updated_at"], str)
+
+
+def test_studio_step_record_includes_provider_meta_and_residual_applied(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from robot_mem.learning.residual_policy import train_residual_policy
+    from robot_mem.studio.server import create_studio_app
+
+    policy_dir = tmp_path / "policy"
+    train_residual_policy(
+        output_dir=policy_dir,
+        algorithm="ppo",
+        device="cpu",
+        scenarios=["blocking_obstacle"],
+        total_timesteps=32,
+        seed=1000,
+        train_seed_start=1000,
+        root_dir=tmp_path,
+    )
+
+    app = create_studio_app(
+        port=8765,
+        default_scenario="blocking_obstacle",
+        db_path=tmp_path / "step_meta_mem.db",
+        ablation_dir=tmp_path / "ablation",
+        policy_path=policy_dir,
+        allow_testserver=True,
+    )
+    headers = _studio_headers(8765)
+
+    with TestClient(app) as client:
+        r2 = client.post(
+            "/api/command",
+            headers=headers,
+            json={
+                "instruction": "Pick up red_cube and place it inside bin.",
+                "arm": "arm2",
+                "scenario": "blocking_obstacle",
+                "max_steps": 8,
+            },
+        )
+        assert r2.status_code == 200
+        steps2 = r2.json()["steps"]
+        assert steps2
+        for st in steps2:
+            assert isinstance(st["provider_meta"], dict)
+            assert st["provider_meta"].get("provider") == "mock"
+            assert st["residual_applied"] is False
+
+        r3 = client.post(
+            "/api/command",
+            headers=headers,
+            json={
+                "instruction": "Pick up red_cube and place it inside bin.",
+                "arm": "arm3",
+                "scenario": "blocking_obstacle",
+                "max_steps": 8,
+            },
+        )
+        assert r3.status_code == 200
+        cmd3 = r3.json()
+        assert cmd3["residual_policy_applied_steps"] >= 1
+        assert any(st["residual_applied"] is True for st in cmd3["steps"])
+        for st in cmd3["steps"]:
+            assert isinstance(st["provider_meta"], dict)
+            assert st["provider_meta"].get("provider") == "mock"
+
+
+def test_studio_ws_live_allows_vite_5173_host_and_origin(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from robot_mem.studio.server import create_studio_app
+
+    app = create_studio_app(
+        port=8765,
+        default_scenario="clean",
+        db_path=tmp_path / "ws_5173.db",
+        ablation_dir=tmp_path / "ablation",
+        allow_testserver=False,
+    )
+
+    with TestClient(app) as client:
+        for host, origin in (
+            ("localhost:5173", "http://localhost:5173"),
+            ("127.0.0.1:5173", "http://127.0.0.1:5173"),
+        ):
+            with client.websocket_connect(
+                "/ws/live",
+                headers={"Host": host, "Origin": origin},
+            ) as ws:
+                msg = ws.receive_json()
+                assert msg["type"] == "state"
+                assert msg["payload"]["scenario"] == "clean"
+
+
+def test_plots_wrap_non_disc_labels_to_max_3_lines(tmp_path: Path) -> None:
+    from robot_mem.eval.plots import _extract_groups, generate_ablation_plots
+
+    def _arm(rate: float, steps: float) -> dict[str, Any]:
+        return {
+            "episodes": 3,
+            "successes": int(round(rate * 3)),
+            "success_rate": rate,
+            "avg_steps": steps,
+            "safety_violations": 0,
+        }
+
+    summary = {
+        "benchmark_scope": "test scope",
+        "scenarios": ["mid_reach_nudge", "swapped_layout", "multi_object_clutter"],
+        "per_scenario": {
+            "mid_reach_nudge": {
+                "arm0": _arm(1.0, 3.0),
+                "arm1": _arm(1.0, 3.0),
+                "arm2": _arm(1.0, 3.0),
+                "arm3": _arm(1.0, 3.0),
+                "non_discriminating": True,
+            },
+            "swapped_layout": {
+                "arm0": _arm(1.0, 2.0),
+                "arm1": _arm(1.0, 2.0),
+                "arm2": _arm(1.0, 2.0),
+                "arm3": _arm(1.0, 2.0),
+                "non_discriminating": True,
+            },
+            "multi_object_clutter": {
+                "arm0": _arm(0.0, 8.0),
+                "arm1": _arm(1.0, 4.0),
+                "arm2": _arm(1.0, 3.0),
+                "arm3": _arm(1.0, 3.0),
+                "non_discriminating": False,
+            },
+        },
+        "overall": {
+            "arm0": _arm(0.67, 4.3),
+            "arm1": _arm(1.0, 3.0),
+            "arm2": _arm(1.0, 2.7),
+            "arm3": _arm(1.0, 2.7),
+        },
+    }
+    labels, _ = _extract_groups(summary)
+    for lbl in labels:
+        assert len(lbl.splitlines()) <= 3, f"Label exceeded 3 lines: {lbl!r}"
+    assert labels[0].endswith("\n(non-disc)")
+    out = generate_ablation_plots(summary, tmp_path / "plots", root_dir=tmp_path)
+    assert Path(out["success_rate_png"]).is_file()
+
+
+def test_studio_empty_post_rejects_non_json_content_type_415(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from robot_mem.studio.server import create_studio_app
+
+    app = create_studio_app(
+        port=8765,
+        default_scenario="clean",
+        db_path=tmp_path / "empty_post.db",
+        ablation_dir=tmp_path / "ablation",
+        allow_testserver=False,
+    )
+
+    with TestClient(app) as client:
+        for path in ("/api/reset", "/api/memory/reset", "/api/ablation/run"):
+            for bad_ct in ("text/plain", "application/x-www-form-urlencoded"):
+                r = client.post(
+                    path,
+                    headers={
+                        "Host": "127.0.0.1:8765",
+                        "Origin": "http://127.0.0.1:8765",
+                        "Content-Type": bad_ct,
+                    },
+                )
+                assert r.status_code == 415, f"{path} with {bad_ct} returned {r.status_code}"
+
+        # Empty POST without Content-Type still allowed on optional-body endpoints
+        r_ok = client.post(
+            "/api/reset",
+            headers={"Host": "127.0.0.1:8765", "Origin": "http://127.0.0.1:8765"},
+        )
+        assert r_ok.status_code == 200
+
+
+def test_studio_validation_error_scrubs_surrogate_and_nan_to_422(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from robot_mem.studio.server import create_studio_app
+
+    app = create_studio_app(
+        port=8765,
+        default_scenario="clean",
+        db_path=tmp_path / "val_err.db",
+        ablation_dir=tmp_path / "ablation",
+        allow_testserver=False,
+    )
+    headers = _studio_headers(8765)
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        for raw_body in (
+            b'{"instruction": "pick red_cube", "max_steps": NaN}',
+            b'{"\\ud800": 1}',
+            b'{"instruction": "\\ud800", "max_steps": "bad"}',
+        ):
+            r = client.post("/api/command", headers=headers, content=raw_body)
+            assert r.status_code == 422, f"Expected 422 for {raw_body!r}, got {r.status_code}: {r.text}"
+            parsed = r.json()
+            assert "detail" in parsed
+
+
+def test_studio_rejects_duplicate_security_headers(tmp_path: Path) -> None:
+    from robot_mem.studio.server import LocalhostSecurityMiddleware
+
+    async def _ok_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.accept"})
+            await send({"type": "websocket.close", "code": 1000})
+            return
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    mw = LocalhostSecurityMiddleware(_ok_app, active_port=8765, allow_testserver=False)
+
+    async def _call(scope_type: str, method: str, headers: list[tuple[bytes, bytes]]) -> int:
+        events: list[dict[str, Any]] = []
+
+        async def _recv() -> dict[str, Any]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def _send(msg: dict[str, Any]) -> None:
+            events.append(msg)
+
+        scope = {
+            "type": scope_type,
+            "method": method,
+            "path": "/api/reset",
+            "headers": headers,
+        }
+        await mw(scope, _recv, _send)
+        for ev in events:
+            if ev["type"] == "http.response.start":
+                return int(ev["status"])
+            if ev["type"] == "websocket.close":
+                return int(ev["code"])
+        raise AssertionError(f"Unexpected events: {events}")
+
+    # Duplicate Host -> 421 HTTP / 1008 WS
+    assert (
+        asyncio.run(
+            _call(
+                "http",
+                "GET",
+                [(b"host", b"127.0.0.1:8765"), (b"host", b"127.0.0.1:8765")],
+            )
+        )
+        == 421
+    )
+    assert (
+        asyncio.run(
+            _call(
+                "websocket",
+                "GET",
+                [
+                    (b"host", b"127.0.0.1:8765"),
+                    (b"host", b"127.0.0.1:8765"),
+                    (b"origin", b"http://127.0.0.1:8765"),
+                ],
+            )
+        )
+        == 1008
+    )
+
+    # Duplicate Origin -> 403 POST / 1008 WS
+    assert (
+        asyncio.run(
+            _call(
+                "http",
+                "POST",
+                [
+                    (b"host", b"127.0.0.1:8765"),
+                    (b"origin", b"http://127.0.0.1:8765"),
+                    (b"origin", b"http://127.0.0.1:8765"),
+                ],
+            )
+        )
+        == 403
+    )
+    assert (
+        asyncio.run(
+            _call(
+                "websocket",
+                "GET",
+                [
+                    (b"host", b"127.0.0.1:8765"),
+                    (b"origin", b"http://127.0.0.1:8765"),
+                    (b"origin", b"http://127.0.0.1:8765"),
+                ],
+            )
+        )
+        == 1008
+    )
+
+    # Duplicate Referer -> 403 (even with single valid Origin)
+    assert (
+        asyncio.run(
+            _call(
+                "http",
+                "POST",
+                [
+                    (b"host", b"127.0.0.1:8765"),
+                    (b"origin", b"http://127.0.0.1:8765"),
+                    (b"referer", b"http://127.0.0.1:8765/"),
+                    (b"referer", b"http://127.0.0.1:8765/other"),
+                ],
+            )
+        )
+        == 403
+    )
+
+    # Duplicate Sec-Fetch-Site -> 403
+    assert (
+        asyncio.run(
+            _call(
+                "http",
+                "POST",
+                [
+                    (b"host", b"127.0.0.1:8765"),
+                    (b"origin", b"http://127.0.0.1:8765"),
+                    (b"sec-fetch-site", b"same-origin"),
+                    (b"sec-fetch-site", b"same-origin"),
+                ],
+            )
+        )
+        == 403
+    )
+
+    # Duplicate Content-Type -> 415
+    assert (
+        asyncio.run(
+            _call(
+                "http",
+                "POST",
+                [
+                    (b"host", b"127.0.0.1:8765"),
+                    (b"origin", b"http://127.0.0.1:8765"),
+                    (b"content-type", b"application/json"),
+                    (b"content-type", b"application/json"),
+                ],
+            )
+        )
+        == 415
+    )

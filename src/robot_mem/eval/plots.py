@@ -69,6 +69,24 @@ def _atomic_save_png(fig: Any, target_path: Path) -> Path:
         shutil.rmtree(staging_dir, ignore_errors=True)
 
 
+def _format_scenario_label(scenario: str, *, non_discriminating: bool) -> str:
+    """Wrap scenario names onto at most 3 lines (including ``(non-disc)`` when set)."""
+    words = [w for w in scenario.split("_") if w]
+    if not words:
+        return "(non-disc)" if non_discriminating else scenario
+    max_name_lines = 2 if non_discriminating else 3
+    lines = list(words)
+    while len(lines) > max_name_lines:
+        best_idx = min(
+            range(len(lines) - 1),
+            key=lambda i: len(lines[i]) + len(lines[i + 1]),
+        )
+        lines[best_idx : best_idx + 2] = [f"{lines[best_idx]} {lines[best_idx + 1]}"]
+    if non_discriminating:
+        lines.append("(non-disc)")
+    return "\n".join(lines)
+
+
 def _extract_groups(
     summary: Mapping[str, Any],
 ) -> tuple[list[str], list[Mapping[str, Any]]]:
@@ -92,10 +110,12 @@ def _extract_groups(
         entry = per_scenario[sc]
         if not isinstance(entry, Mapping):
             raise ValueError(f"summary['per_scenario'][{sc!r}] must be a mapping")
-        label = sc.replace("_", "\n")
-        if entry.get("non_discriminating"):
-            label = f"{label}\n(non-disc)"
-        labels.append(label)
+        labels.append(
+            _format_scenario_label(
+                sc,
+                non_discriminating=bool(entry.get("non_discriminating")),
+            )
+        )
         groups.append(entry)
 
     labels.append("OVERALL")
@@ -182,14 +202,14 @@ def _plot_grouped_metric(
         ax.spines["right"].set_visible(False)
         ax.legend(
             loc="upper center",
-            bbox_to_anchor=(0.5, -0.21),
+            bbox_to_anchor=(0.5, -0.26),
             ncol=2,
             frameon=False,
             fontsize=8.5,
         )
         fig.suptitle(title, fontsize=12, fontweight="bold", y=0.98)
         ax.set_title(subtitle, fontsize=8.5, color="#4B5563", pad=8)
-        fig.tight_layout(rect=(0.0, 0.06, 1.0, 0.93))
+        fig.tight_layout(rect=(0.0, 0.08, 1.0, 0.93))
         return _atomic_save_png(fig, target_path)
     finally:
         plt.close(fig)
