@@ -319,3 +319,154 @@ def test_validate_dir_rejects_bare_tmp_and_traversal() -> None:
     with pytest.raises(ValueError):
         record_showcase.validate_output_dir(Path("-bad"))
     assert os.environ.get("MUJOCO_GL", "").lower() != "egl"
+
+
+def test_validate_relative_paths_accepted_and_leading_dash_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert record_showcase.validate_output_dir(".") == tmp_path.resolve()
+    assert record_showcase.validate_output_file("hero.gif", suffix=".gif") == (tmp_path / "hero.gif").resolve()
+    assert record_showcase.validate_output_file("./tower.mp4", suffix=".mp4") == (tmp_path / "tower.mp4").resolve()
+    with pytest.raises(ValueError):
+        record_showcase.validate_output_file(".", suffix=".mp4")
+    with pytest.raises(ValueError):
+        record_showcase.validate_output_file("-bad.mp4", suffix=".mp4")
+
+
+def test_public_artifacts_written_with_0644_mode(tmp_path: Path) -> None:
+    import stat
+
+    bundle: dict[str, Any] = {
+        "id": "perm_test",
+        "title": "Perm Test",
+        "subtitle": "Checks 0644 mode",
+        "scenario": "clean",
+        "arm": "arm2",
+        "provider": "mock",
+        "fps": 24,
+        "duration_s": 0.1,
+        "video_file": "perm_test.mp4",
+        "task_success": True,
+        "violations_total": 0,
+        "summary_metrics": {"steps": 1},
+        "timeline": [
+            {
+                "t_s": 0.0,
+                "step_index": 0,
+                "stage_label": "S0",
+                "phase": "VERIFIED",
+                "skill_call": "place(bin)",
+                "verifier_signal": "ok",
+                "memory_hit": False,
+                "reflect_diagnosis": None,
+                "safety_force_n": 1.0,
+                "violations_total": 0,
+            }
+        ],
+    }
+    json_path = tmp_path / "perm_test.json"
+    record_showcase._atomic_write_json(json_path, bundle)
+    assert stat.S_IMODE(json_path.stat().st_mode) == 0o644
+
+    mp4_path = tmp_path / "perm_test.mp4"
+    with record_showcase._StreamingFFmpegWriter(mp4_path, width=64, height=64, fps=12, crf=24) as w:
+        w.write(_make_solid_rgb(64, 64, (20, 40, 80)))
+        w.write(_make_solid_rgb(64, 64, (30, 60, 90)))
+    assert stat.S_IMODE(mp4_path.stat().st_mode) == 0o644
+
+    gif_path = tmp_path / "hero.gif"
+    record_showcase._export_hero_gif(mp4_path, gif_path)
+    assert stat.S_IMODE(gif_path.stat().st_mode) == 0o644
+
+
+def test_streaming_ffmpeg_writer_close_terminates_stalled_child(tmp_path: Path) -> None:
+    import time
+
+    writer = record_showcase._StreamingFFmpegWriter(
+        tmp_path / "abort.mp4", width=64, height=64, fps=12, crf=24
+    )
+    # Spawn a stalled subprocess ignoring nothing (SIGTERM terminates immediately)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    writer._proc = proc
+    t0 = time.monotonic()
+    writer.close(commit=False)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 3.0
+    assert proc.poll() is not None
+    assert not (tmp_path / "abort.mp4").exists()
+
+
+def test_vlm_live_provider_error_exits_1_and_scrubs_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from robot_mem.planner.providers import ProviderError
+
+    fake_key = "SUPER_SECRET_KEY_VALUE_987654"
+    monkeypatch.setenv("GEMINI_API_KEY", fake_key)
+
+    class _FailingProvider:
+        name = "gemini"
+        model = "fake-model"
+
+        async def generate_json(
+            self,
+            system_prompt: str,
+            user_payload: str,
+            image_rgb: np.ndarray | None = None,
+        ) -> tuple[str, dict[str, Any]]:
+            del system_prompt, user_payload, image_rgb
+            raise ProviderError(
+                f"upstream failed with key={fake_key} raw={fake_key}",
+                provider="gemini",
+                retryable=False,
+            )
+
+    monkeypatch.setattr(
+        record_showcase, "create_provider", lambda *_a, **_kw: _FailingProvider()
+    )
+    out_dir = tmp_path / "replays"
+    code = record_showcase.main(
+        ["--scenes", "vlm_live", "--provider", "gemini", "--out-dir", str(out_dir)]
+    )
+
+    assert code == 1
+    captured = capsys.readouterr()
+    assert fake_key not in captured.err
+    assert fake_key not in captured.out
+    raw_json = (out_dir / "vlm_live.json").read_text(encoding="utf-8")
+    assert fake_key not in raw_json
+    assert "key=" not in raw_json.lower() or "[REDACTED]" in raw_json
+    bundle = json.loads(raw_json)
+    record_showcase.validate_replay_bundle(bundle)
+    assert bundle["task_success"] is False
+    assert bundle["summary_metrics"].get("error")
+    assert bundle["timeline"][0]["reflect_diagnosis"] is not None
+    assert "[REDACTED]" in bundle["timeline"][0]["reflect_diagnosis"]
+
+
+def test_main_rejects_identical_out_dir_and_film_dir(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    shared = tmp_path / "shared"
+    code = record_showcase.main(
+        [
+            "--scenes",
+            "tower",
+            "--out-dir",
+            str(shared),
+            "--film-dir",
+            str(shared),
+        ]
+    )
+    assert code == 2
+    assert "must differ" in capsys.readouterr().err

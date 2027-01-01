@@ -115,8 +115,9 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"AIza[0-9A-Za-z_\-]{10,}"),
     re.compile(r"gsk_[0-9A-Za-z_\-]{10,}"),
     re.compile(r"(?i)Bearer\s+[A-Za-z0-9._\-]+"),
-    re.compile(r"(?i)(?:GEMINI_API_KEY|GROQ_API_KEY|api[_-]?key)\s*[:=]\s*[^\s&\"']+"),
+    re.compile(r"(?i)(?:GEMINI_API_KEY|GROQ_API_KEY|api[_-]?key|key)\s*[:=]\s*[^\s&\"']+"),
 )
+_SECRET_ENV_VARS: tuple[str, ...] = ("GEMINI_API_KEY", "GROQ_API_KEY")
 
 _MACOS_ALLOWED_SYSTEM_SYMLINKS: frozenset[Path] = frozenset(
     {Path("/tmp"), Path("/var"), Path("/etc")}
@@ -171,14 +172,29 @@ def _load_font(size: int, *, mono: bool = False) -> ImageFont.FreeTypeFont | Ima
     return ImageFont.load_default()
 
 
+def _live_env_secrets() -> tuple[str, ...]:
+    vals: list[str] = []
+    for env_name in _SECRET_ENV_VARS:
+        val = os.environ.get(env_name, "").strip()
+        if len(val) >= 8:
+            vals.append(val)
+    return tuple(vals)
+
+
 def _scrub_secrets(text: str) -> str:
     clean = text.encode("utf-8", errors="replace").decode("utf-8")
+    for secret_val in _live_env_secrets():
+        if secret_val in clean:
+            clean = clean.replace(secret_val, "[REDACTED]")
     for pat in _SECRET_PATTERNS:
         clean = pat.sub("[REDACTED]", clean)
     return clean
 
 
 def _contains_secret(text: str) -> bool:
+    for secret_val in _live_env_secrets():
+        if secret_val in text:
+            return True
     return any(pat.search(text) for pat in _SECRET_PATTERNS)
 
 
@@ -224,11 +240,13 @@ def validate_output_dir(path: str | Path) -> Path:
     p = Path(raw)
     if ".." in p.parts:
         raise ValueError("Output directory must not contain '..'")
-    if not p.name or p.name.startswith("-"):
+    if p.name.startswith("-"):
         raise ValueError("Output directory name must not be empty or start with '-'")
     abs_p = p if p.is_absolute() else (Path.cwd() / p)
     _check_parent_chain_no_unsafe_symlinks(abs_p)
     resolved = abs_p.resolve()
+    if not resolved.name or resolved.name.startswith("-"):
+        raise ValueError("Output directory name must not be empty or start with '-'")
     if resolved in _BARE_TMP_DIRS:
         raise ValueError("Refusing bare /tmp as output directory; specify a dedicated subdirectory")
     return resolved
@@ -244,7 +262,7 @@ def validate_output_file(path: str | Path, *, suffix: str) -> Path:
     p = Path(raw)
     if ".." in p.parts:
         raise ValueError("Output file must not contain '..'")
-    if not p.name or p.name.startswith("-"):
+    if not p.name or p.name in (".", "..") or p.name.startswith("-"):
         raise ValueError("Output filename must not be empty or start with '-'")
     if p.suffix.lower() != suffix.lower():
         raise ValueError(f"Output file must end with '{suffix}', got {p.suffix!r}")
@@ -740,7 +758,7 @@ def _atomic_write_json(target_path: Path, payload: dict[str, Any]) -> None:
             except OSError:
                 pass
             raise
-        os.chmod(staged, 0o600)
+        os.chmod(staged, 0o644)
         _check_target_not_symlink_or_hardlink(target)
         os.replace(str(staged), str(target))
     finally:
@@ -824,24 +842,56 @@ class _StreamingFFmpegWriter:
         stderr_data = b""
         rc = 0
         try:
-            if self._proc is not None:
-                if self._proc.stdin is not None:
+            proc = self._proc
+            self._proc = None
+            if proc is not None:
+                if proc.stdin is not None:
                     try:
-                        self._proc.stdin.close()
+                        proc.stdin.close()
                     except OSError:
                         pass
-                if self._proc.stderr is not None:
-                    stderr_data = self._proc.stderr.read()
-                    self._proc.stderr.close()
-                rc = self._proc.wait()
-                self._proc = None
+                    proc.stdin = None
+                if not commit:
+                    try:
+                        proc.terminate()
+                    except ProcessLookupError:
+                        pass
+                timeout_s = 5.0 if not commit else 60.0
+                try:
+                    _, stderr_data = proc.communicate(timeout=timeout_s)
+                    rc = proc.returncode if proc.returncode is not None else 0
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        _, stderr_data = proc.communicate(timeout=5.0)
+                    except BaseException:
+                        proc.wait(timeout=5.0)
+                        stderr_data = b""
+                    rc = proc.returncode if proc.returncode is not None else -9
+                    if commit:
+                        raise RuntimeError(
+                            f"ffmpeg encode timed out after {timeout_s:.0f}s for {self.out_path}"
+                        )
+                except BaseException:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        proc.wait(timeout=5.0)
+                    except Exception:
+                        pass
+                    raise
             if commit:
                 if rc != 0:
                     msg = stderr_data.decode("utf-8", errors="replace").strip()
                     raise RuntimeError(f"ffmpeg encode failed (exit {rc}): {_scrub_secrets(msg)}")
                 if self.frame_count == 0 or self._staged_path is None or not self._staged_path.is_file():
                     raise RuntimeError(f"ffmpeg produced no output for {self.out_path}")
-                os.chmod(self._staged_path, 0o600)
+                os.chmod(self._staged_path, 0o644)
                 _check_target_not_symlink_or_hardlink(self.out_path)
                 os.replace(str(self._staged_path), str(self.out_path))
                 self._staged_path = None
@@ -1027,6 +1077,7 @@ def _export_hero_gif(
                 ],
                 check=True,
                 capture_output=True,
+                timeout=60,
             )
             subprocess.run(
                 [
@@ -1039,10 +1090,11 @@ def _export_hero_gif(
                 ],
                 check=True,
                 capture_output=True,
+                timeout=60,
             )
             size = staged_gif.stat().st_size
             if size <= max_bytes or (width, fps) == attempts[-1]:
-                os.chmod(staged_gif, 0o600)
+                os.chmod(staged_gif, 0o644)
                 _check_target_not_symlink_or_hardlink(target)
                 os.replace(str(staged_gif), str(target))
                 return size
@@ -1977,6 +2029,11 @@ async def record_vlm_live(
                         else ("SAFETY_OK" if ok else "FAIL")
                     )
                     pm = step_log.provider_meta or {}
+                    diag_text: str | None = None
+                    if step_log.planner_error:
+                        diag_text = _scrub_secrets(step_log.planner_error)
+                    elif not ok:
+                        diag_text = _scrub_secrets(str(pm.get("model", ""))) or None
                     timeline.append(
                         _make_event(
                             t_s=t_s,
@@ -1986,9 +2043,7 @@ async def record_vlm_live(
                             skill_call=_format_skill_call(step_log.skill_call),
                             verifier_signal=sig,
                             memory_hit=bool(trace.reused_patch_ids),
-                            reflect_diagnosis=(
-                                str(pm.get("model", "")) if not ok else None
-                            ),
+                            reflect_diagnosis=diag_text,
                             safety_force_n=float(
                                 ((res.get("state_after") or {}).get("robot") or {}).get(
                                     "ee_force_norm", 0.0
@@ -2036,6 +2091,7 @@ async def record_vlm_live(
             "avg_latency_ms": trace.avg_planner_latency_ms,
             "providers_used": [_scrub_secrets(p) for p in trace.providers_used],
             "memory_hits": len(trace.reused_patch_ids),
+            "error": _scrub_secrets(trace.error) if trace.error else None,
         },
         "timeline": timeline,
     }
@@ -2132,6 +2188,10 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"Invalid output path: {exc}\n")
         return 2
 
+    if film_dir is not None and film_dir == out_dir:
+        sys.stderr.write("Invalid output path: --film-dir must differ from --out-dir\n")
+        return 2
+
     out_dir.mkdir(parents=True, exist_ok=True)
     if film_dir is not None:
         film_dir.mkdir(parents=True, exist_ok=True)
@@ -2143,6 +2203,7 @@ def main(argv: list[str] | None = None) -> int:
         else (args.width, args.height)
     )
 
+    had_provider_error = False
     for scene in scenes:
         print(f"[record_showcase] recording scene={scene} render={render_size[0]}x{render_size[1]} fps={args.fps}", flush=True)
         if scene == "reflect_split":
@@ -2205,8 +2266,12 @@ def main(argv: list[str] | None = None) -> int:
             f"web_mp4={mp4_size_kb:.1f}KB",
             flush=True,
         )
+        scene_err = (bundle.get("summary_metrics") or {}).get("error")
+        if scene == "vlm_live" and scene_err:
+            sys.stderr.write(f"vlm_live provider error: {_scrub_secrets(str(scene_err))}\n")
+            had_provider_error = True
 
-    return 0
+    return 1 if had_provider_error else 0
 
 
 if __name__ == "__main__":
