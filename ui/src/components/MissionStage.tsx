@@ -295,6 +295,11 @@ export function MissionStage({
                   {d}
                 </option>
               ))}
+              {state.destination !== "bin" && state.destination !== "sort_zone" ? (
+                <option value={state.destination} disabled>
+                  Stacked on {state.destination}
+                </option>
+              ) : null}
             </select>
           </div>
         </div>

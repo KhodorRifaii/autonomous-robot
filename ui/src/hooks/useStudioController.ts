@@ -317,9 +317,11 @@ export function useStudioController() {
       const nextTarget = isSingleObjectScenario
         ? "red_cube"
         : (overrides?.target_object ?? studioState.target_object);
-      const nextDest = isSingleObjectScenario
+      const fallbackDest: DestinationName =
+        studioState.destination === "sort_zone" ? "sort_zone" : "bin";
+      const nextDest: DestinationName = isSingleObjectScenario
         ? "bin"
-        : (overrides?.destination ?? studioState.destination);
+        : (overrides?.destination ?? fallbackDest);
       const nextSeed = overrides?.seed ?? studioState.seed;
 
       if (mode === "live") {
@@ -403,8 +405,6 @@ export function useStudioController() {
             instruction: cleaned,
             arm: studioState.arm,
             scenario: studioState.scenario,
-            target_object: studioState.target_object,
-            destination: studioState.destination,
             max_steps: 10,
           });
           setStudioState(res.state);
@@ -536,7 +536,11 @@ export function useStudioController() {
               ...prev,
               running: !isLast,
               scene_state: nextScene,
-              scene_graph: deriveSceneGraph(nextScene, prev.target_object, prev.destination),
+              scene_graph: deriveSceneGraph(
+                nextScene,
+                prev.target_object,
+                prev.destination === "sort_zone" ? "sort_zone" : "bin",
+              ),
               safety: {
                 ...prev.safety,
                 ee_force_norm: frame.ee_force_norm,

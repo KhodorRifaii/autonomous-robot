@@ -43,7 +43,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -53,7 +53,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from robot_mem.contracts import (
     ALLOWED_CAMERAS,
@@ -152,7 +152,10 @@ class ResetRequest(BaseModel):
 class CommandRequest(BaseModel):
     model_config = _STRICT_CONFIG
 
-    instruction: str = Field(min_length=1, max_length=512)
+    instruction: Annotated[
+        str,
+        StringConstraints(strip_whitespace=True, min_length=1, max_length=512),
+    ]
     arm: ArmName | None = None
     scenario: ScenarioName | None = None
     target_object: str | None = None
@@ -936,27 +939,34 @@ class _SpawnSimWorker:
         return await loop.run_in_executor(self._ipc_executor, self.call_sync, op_name, *args)
 
     def close_sync(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+        acquired = self._call_lock.acquire(timeout=5.0)
         try:
+            if self._closed:
+                return
+            self._closed = True
             if self._proc.is_alive():
-                self._req_counter += 1
-                req_id = self._req_counter
-                try:
-                    self._cmd_q.put((req_id, "__shutdown__", ()))
+                if acquired:
+                    self._req_counter += 1
+                    req_id = self._req_counter
                     try:
-                        self._res_q.get(timeout=5.0)
-                    except queue.Empty:
+                        self._cmd_q.put((req_id, "__shutdown__", ()))
+                        try:
+                            self._res_q.get(timeout=5.0)
+                        except queue.Empty:
+                            pass
+                    except Exception:
                         pass
-                except Exception:
-                    pass
-                self._proc.join(timeout=5.0)
+                    self._proc.join(timeout=5.0)
                 if self._proc.is_alive():
                     self._proc.terminate()
                     self._proc.join(timeout=2.0)
+                if self._proc.is_alive():
+                    self._proc.kill()
+                    self._proc.join(timeout=1.0)
         finally:
-            self._ipc_executor.shutdown(wait=True)
+            if acquired:
+                self._call_lock.release()
+            self._ipc_executor.shutdown(wait=acquired, cancel_futures=not acquired)
             for q in (self._cmd_q, self._res_q, self.frame_queue):
                 try:
                     q.close()
@@ -968,6 +978,43 @@ class _SpawnSimWorker:
 # ---------------------------------------------------------------------------
 # Studio Runtime (Single-Thread / Spawn Affinity & WS Broadcaster)
 # ---------------------------------------------------------------------------
+
+
+def _is_patch_applicable(
+    patch: RetrievedPatch,
+    state: SceneState,
+    *,
+    target_object: str,
+    stage_index: int,
+    workspace_bounds: dict[str, list[float]],
+) -> bool:
+    """Return False when a push_aside patch targets a cleared/out-of-workspace obstacle or stage > 0."""
+    prefix = patch.recovery_patch.symbolic_prefix or []
+    for step in prefix:
+        if not isinstance(step, dict) or step.get("skill") != "push_aside":
+            continue
+        if stage_index > 0:
+            return False
+        obs_name = step.get("target")
+        if not isinstance(obs_name, str):
+            return False
+        obs = state.objects.get(obs_name)
+        tgt = state.objects.get(target_object)
+        if obs is None or not obs.movable or tgt is None:
+            return False
+        ox, oy = float(obs.pos_xyz[0]), float(obs.pos_xyz[1])
+        tx, ty = float(tgt.pos_xyz[0]), float(tgt.pos_xyz[1])
+        x_lo, x_hi = workspace_bounds["x"]
+        y_lo, y_hi = workspace_bounds["y"]
+        if ox < x_lo or ox > x_hi or oy < y_lo or oy > y_hi:
+            return False
+        obs_hx = 0.5 * float(obs.bbox_xyz[0])
+        obs_hy = 0.5 * float(obs.bbox_xyz[1])
+        tgt_hx = 0.5 * float(tgt.bbox_xyz[0])
+        tgt_hy = 0.5 * float(tgt.bbox_xyz[1])
+        if abs(ox - tx) > (obs_hx + tgt_hx + 0.03) or abs(oy - ty) > (obs_hy + tgt_hy + 0.03):
+            return False
+    return True
 
 
 class _StudioRuntime:
@@ -1007,6 +1054,7 @@ class _StudioRuntime:
         self._memory_store: EpisodicMemoryStore | None = None
         self._cached_state: StateResponse | None = None
         self._cached_jpeg: bytes = b""
+        self._cached_jpeg_camera: str = self.camera
         self.latest_frame_b64: str = ""
         self._owns_temp_dir: Path | None = None
 
@@ -1057,6 +1105,7 @@ class _StudioRuntime:
                 continue
             raw_bytes = bytes(jpeg_bytes)
             self._cached_jpeg = raw_bytes
+            self._cached_jpeg_camera = str(cam)
             frame_b64 = base64.b64encode(raw_bytes).decode("ascii")
             self.latest_frame_b64 = frame_b64
             if self._cached_state is not None:
@@ -1111,6 +1160,7 @@ class _StudioRuntime:
         running: bool,
     ) -> StateResponse:
         self._cached_jpeg = jpeg_bytes
+        self._cached_jpeg_camera = self.camera
         frame_b64 = base64.b64encode(jpeg_bytes).decode("ascii")
         self.latest_frame_b64 = frame_b64
         sg = build_scene_graph(scene_state)
@@ -1222,15 +1272,15 @@ class _StudioRuntime:
         st_dict, jpeg = await self._run_sim("get_state", self.camera)
         return self._make_snapshot(SceneState.model_validate(st_dict), jpeg, running=self._busy)
 
-    async def get_frame_jpeg(self, camera: str) -> bytes:
+    async def get_frame_jpeg(self, camera: str) -> tuple[bytes, str]:
         if camera not in ALLOWED_CAMERAS:
             raise HTTPException(
                 status_code=400,
                 detail=f"Invalid camera {camera!r}; choose from {', '.join(ALLOWED_CAMERAS)}",
             )
         if self.busy and self._cached_jpeg:
-            return self._cached_jpeg
-        return await self._run_sim("render_jpeg", camera)
+            return self._cached_jpeg, (self._cached_jpeg_camera or self.camera)
+        return await self._run_sim("render_jpeg", camera), camera
 
     async def reset(self, req: ResetRequest) -> StateResponse:
         self._check_not_busy()
@@ -1249,7 +1299,12 @@ class _StudioRuntime:
         next_dest = (
             req.destination
             if req.destination is not None
-            else (self.destination if next_scenario == "multi_object_clutter" else "bin")
+            else (
+                self.destination
+                if next_scenario == "multi_object_clutter"
+                and self.destination in ("bin", "sort_zone")
+                else "bin"
+            )
         )
         _validate_scenario_goal(next_scenario, next_target, next_dest)
 
@@ -1384,6 +1439,17 @@ class _StudioRuntime:
                     target_scenario,
                     st_target,
                     st_dest,
+                    allow_cube_destination=True,
+                )
+            if req.target_object is not None or req.destination is not None:
+                val_target = (
+                    req.target_object if req.target_object is not None else stages[0][0]
+                )
+                val_dest = req.destination if req.destination is not None else stages[0][1]
+                _validate_scenario_goal(
+                    target_scenario,
+                    val_target,
+                    val_dest,
                     allow_cube_destination=True,
                 )
             should_reset = bool(req.reset_first) or (target_scenario != self.scenario)
@@ -1529,6 +1595,17 @@ class _StudioRuntime:
 
                         proactive_patches, ts_map = await self._run_db(_proactive)
                         updated_at_map.update(ts_map)
+                        proactive_patches = [
+                            p
+                            for p in proactive_patches
+                            if _is_patch_applicable(
+                                p,
+                                state,
+                                target_object=stage_target,
+                                stage_index=stage_i,
+                                workspace_bounds=self._safety_gate.workspace_bounds,
+                            )
+                        ]
                     self.retrieved_patches = [
                         _serialize_memory_item(
                             p, updated_at=updated_at_map.get(p.episode_id, "")
@@ -1677,11 +1754,20 @@ class _StudioRuntime:
                                 if (
                                     p.episode_id in retrieved_patch_map
                                     and p.episode_id in applied_patch_ids
-                                    and p.verifier_signal == sig
+                                    and (
+                                        p.verifier_signal == sig
+                                        or result.status == "REJECTED_BY_SAFETY"
+                                    )
                                     and p.episode_id not in failed_reused_ids
                                 ):
                                     reuse_outcomes[p.episode_id] = False
                                     failed_reused_ids.add(p.episode_id)
+                            if failed_reused_ids:
+                                active_patches = [
+                                    p
+                                    for p in active_patches
+                                    if p.episode_id not in failed_reused_ids
+                                ]
 
                             post_sg = build_scene_graph(result.state_after)
                             recovered: list[RetrievedPatch] = []
@@ -1708,7 +1794,16 @@ class _StudioRuntime:
                                 cands, reactive_ts_map = await self._run_db(_reactive_retrieve)
                                 updated_at_map.update(reactive_ts_map)
                                 recovered = [
-                                    c for c in cands if c.episode_id not in failed_reused_ids
+                                    c
+                                    for c in cands
+                                    if c.episode_id not in failed_reused_ids
+                                    and _is_patch_applicable(
+                                        c,
+                                        result.state_after,
+                                        target_object=stage_target,
+                                        stage_index=stage_i,
+                                        workspace_bounds=self._safety_gate.workspace_bounds,
+                                    )
                                 ]
 
                             if recovered:
@@ -1976,8 +2071,8 @@ def create_studio_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        await runtime.startup()
         try:
+            await runtime.startup()
             yield
         finally:
             await runtime.shutdown()
@@ -2031,11 +2126,15 @@ def create_studio_app(
 
     @app.get("/api/frame.jpg")
     async def api_frame(camera: str = Query(default="agentview")) -> Response:
-        jpeg = await runtime.get_frame_jpeg(camera)
+        jpeg, actual_camera = await runtime.get_frame_jpeg(camera)
         return Response(
             content=jpeg,
             media_type="image/jpeg",
-            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "X-Studio-Camera": actual_camera,
+            },
         )
 
     @app.post("/api/reset", response_model=StateResponse)

@@ -186,7 +186,7 @@ export interface StateResponse {
   trial: number;
   running: boolean;
   target_object: TargetObjectName;
-  destination: DestinationName;
+  destination: DestinationName | TargetObjectName;
   scene_state: SceneState;
   scene_graph: SceneGraph;
   safety: SafetyTelemetry;

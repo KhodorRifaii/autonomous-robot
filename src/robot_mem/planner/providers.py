@@ -804,7 +804,14 @@ _NL_STACK_PATTERN = re.compile(
     rf"\b{_NL_CUBE_TOKEN}\b\s+(?:on\s+top\s+of|onto|atop|on)\s+(?:the\s+)?\b{_NL_CUBE_TOKEN}\b",
     re.IGNORECASE,
 )
-_NL_TOWER_MISSION_PATTERN = re.compile(r"\btower\b|\bstack\s+all\b", re.IGNORECASE)
+_NL_TOWER_NEGATION_PATTERN = re.compile(
+    r"\b(?:do\s+not|don['’]t|never|avoid|skip|without|not\s+(?:a|the))\b[^.;!?,]{0,40}\b(?:tower|stack\s+all)\b",
+    re.IGNORECASE,
+)
+_NL_TOWER_MISSION_PATTERN = re.compile(
+    r"\b(?:build|stack|make|create|construct|assemble)\b[^.;!?,]{0,30}\btower\b|\bstack\s+all\b",
+    re.IGNORECASE,
+)
 _NL_SORT_ALL_MISSION_PATTERN = re.compile(
     r"\bsort\s+all\b|\bsort\s+(?:the\s+)?cubes\b", re.IGNORECASE
 )
@@ -853,7 +860,7 @@ def parse_multi_step_mission(instruction: str) -> list[tuple[str, str]] | None:
     if not isinstance(instruction, str) or not instruction.strip():
         return None
     text = instruction.strip()
-    if _NL_TOWER_MISSION_PATTERN.search(text):
+    if _NL_TOWER_MISSION_PATTERN.search(text) and not _NL_TOWER_NEGATION_PATTERN.search(text):
         return [
             ("red_cube", "bin"),
             ("blue_cube", "red_cube"),

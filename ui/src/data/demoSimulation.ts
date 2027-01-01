@@ -343,10 +343,12 @@ export function applyDemoPerturbation(
     },
   };
 
+  const staticDest: DestinationName =
+    prev.destination === "sort_zone" ? "sort_zone" : "bin";
   const nextState: StateResponse = {
     ...prev,
     scene_state: nextScene,
-    scene_graph: deriveSceneGraph(nextScene, prev.target_object, prev.destination),
+    scene_graph: deriveSceneGraph(nextScene, prev.target_object, staticDest),
     safety: {
       ...prev.safety,
       holding,
@@ -467,7 +469,8 @@ export function buildDemoExecutionPlan(
 ): { frames: DemoPlanFrame[]; retrieved: MemoryItem[] } {
   const { scenario, arm, target_object, destination } = state;
   const targetObj = state.scene_state.objects[target_object];
-  const destPos = getDestinationPos(scenario, destination);
+  const staticDest: DestinationName = destination === "sort_zone" ? "sort_zone" : "bin";
+  const destPos = getDestinationPos(scenario, staticDest);
   const targetPos: Vec3 = targetObj ? [...targetObj.pos_xyz] : [-0.05, -0.06, 0.824];
   const useMemory = arm === "arm2" || arm === "arm3";
   const useReflect = arm !== "arm0";
