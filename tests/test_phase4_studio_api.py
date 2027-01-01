@@ -428,6 +428,7 @@ def test_studio_api_endpoints_and_memory_lifecycle(tmp_path: Path) -> None:
                 "arm": "arm2",
                 "scenario": "blocking_obstacle",
                 "max_steps": 8,
+                "reset_first": True,
             },
         )
         assert r_cmd2.status_code == 200
@@ -719,6 +720,7 @@ def test_studio_retrieved_patches_emit_flat_memory_items(tmp_path: Path) -> None
                 "arm": "arm2",
                 "scenario": "blocking_obstacle",
                 "max_steps": 8,
+                "reset_first": True,
             },
         )
         assert r2.status_code == 200
@@ -786,6 +788,7 @@ def test_studio_step_record_includes_provider_meta_and_residual_applied(tmp_path
                 "arm": "arm3",
                 "scenario": "blocking_obstacle",
                 "max_steps": 8,
+                "reset_first": True,
             },
         )
         assert r3.status_code == 200

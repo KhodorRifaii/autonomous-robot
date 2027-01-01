@@ -794,16 +794,47 @@ _NL_DEST_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (re.compile(r"\bbin\b|\bdrop\s+zone\b|\bbasket\b", re.IGNORECASE), "bin"),
 )
+_NL_CUBE_TOKEN = (
+    r"(red_cube|blue_cube|green_cube|"
+    r"red(?:\s+(?:cube|block))?|"
+    r"blue(?:\s+(?:cube|block))?|"
+    r"green(?:\s+(?:cube|block))?)"
+)
+_NL_STACK_PATTERN = re.compile(
+    rf"\b{_NL_CUBE_TOKEN}\b\s+(?:on\s+top\s+of|onto|atop|on)\s+(?:the\s+)?\b{_NL_CUBE_TOKEN}\b",
+    re.IGNORECASE,
+)
+_NL_TOWER_MISSION_PATTERN = re.compile(r"\btower\b|\bstack\s+all\b", re.IGNORECASE)
+_NL_SORT_ALL_MISSION_PATTERN = re.compile(
+    r"\bsort\s+all\b|\bsort\s+(?:the\s+)?cubes\b", re.IGNORECASE
+)
+
+
+def _normalize_cube_token(raw: str) -> str:
+    low = raw.strip().lower()
+    if low.startswith("red"):
+        return "red_cube"
+    if low.startswith("blue"):
+        return "blue_cube"
+    return "green_cube"
 
 
 def parse_nl_goal(instruction: str) -> tuple[str | None, str | None]:
     """Parse natural-language target object and destination tokens from ``instruction``.
 
+    Supports both static zone destinations (``bin``, ``sort_zone``) and cube-on-cube
+    stacking phrases (e.g. ``"stack blue cube on red cube"``, ``"put green on blue"``).
     Returns ``(target_object, destination)`` with ``None`` for unspecified components.
     """
     if not isinstance(instruction, str) or not instruction.strip():
         return (None, None)
     text = instruction.strip()
+    stack_match = _NL_STACK_PATTERN.search(text)
+    if stack_match is not None:
+        src = _normalize_cube_token(stack_match.group(1))
+        dst = _normalize_cube_token(stack_match.group(2))
+        if src != dst:
+            return (src, dst)
     target: str | None = None
     for pat, name in _NL_TARGET_PATTERNS:
         if pat.search(text):
@@ -817,6 +848,26 @@ def parse_nl_goal(instruction: str) -> tuple[str | None, str | None]:
     return (target, dest)
 
 
+def parse_multi_step_mission(instruction: str) -> list[tuple[str, str]] | None:
+    """Parse chained multi-step missions into sequential ``(target_object, destination)`` stages."""
+    if not isinstance(instruction, str) or not instruction.strip():
+        return None
+    text = instruction.strip()
+    if _NL_TOWER_MISSION_PATTERN.search(text):
+        return [
+            ("red_cube", "bin"),
+            ("blue_cube", "red_cube"),
+            ("green_cube", "blue_cube"),
+        ]
+    if _NL_SORT_ALL_MISSION_PATTERN.search(text):
+        return [
+            ("red_cube", "bin"),
+            ("blue_cube", "sort_zone"),
+            ("green_cube", "bin"),
+        ]
+    return None
+
+
 def _resolve_mock_goal(
     goal: dict[str, Any],
     objects: dict[str, Any],
@@ -825,13 +876,17 @@ def _resolve_mock_goal(
     target = str(goal.get("target_object") or "red_cube")
     destination = str(goal.get("destination") or "bin")
     instruction = goal.get("instruction")
-    if isinstance(instruction, str) and instruction.strip():
+    if (
+        isinstance(instruction, str)
+        and instruction.strip()
+        and parse_multi_step_mission(instruction) is None
+    ):
         nl_target, nl_dest = parse_nl_goal(instruction)
         if nl_target is not None:
             node = objects.get(nl_target)
             if isinstance(node, dict) and node.get("movable", False):
                 target = nl_target
-        if nl_dest is not None and nl_dest in objects:
+        if nl_dest is not None and nl_dest in objects and nl_dest != target:
             destination = nl_dest
     return target, destination
 
@@ -912,6 +967,8 @@ class MockPlannerProvider:
                 "placement_missed_bin",
             ):
                 place_speed = min(0.35, float(delta["speed_scale"]))
+            elif destination in ("red_cube", "blue_cube", "green_cube"):
+                place_speed = 0.4
             else:
                 place_speed = 0.5
             return {

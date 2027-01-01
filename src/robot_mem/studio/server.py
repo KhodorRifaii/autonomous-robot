@@ -5,11 +5,11 @@ Architecture & Security invariants:
   - Uses ``ThreadPoolExecutor(max_workers=1, thread_name_prefix="mujoco-studio")``
     for all SQLite operations and Linux EGL MuJoCo calls.
   - On macOS (Darwin), Cocoa's ``NSOpenGLContext`` / ``NSWindow`` requires thread 0
-    (the process main thread). When running under ``uvicorn`` on the main thread,
-    MuJoCo executes directly on the main thread; when invoked from a non-main thread
-    (e.g. ``fastapi.testclient.TestClient``'s portal thread), MuJoCo transparently
-    delegates to a dedicated single-worker ``spawn`` process whose thread 0 owns the
-    CGL context and is shut down cleanly on lifespan exit.
+    (the process main thread). Studio ALWAYS delegates MuJoCo physics and 640x480
+    HD offscreen rendering to a dedicated single-worker ``spawn`` process whose
+    thread 0 owns the CGL context and streams live 15-20 FPS JPEG frames over a
+    bounded ``multiprocessing.Queue`` without ever blocking uvicorn's asyncio loop,
+    shutting down cleanly on lifespan exit.
 - Pure ASGI ``LocalhostSecurityMiddleware`` intercepts BOTH HTTP and WebSocket
   scopes to block DNS rebinding (HTTP 421 / WS 1008), cross-origin CSRF (HTTP 403),
   disallowed ``Sec-Fetch-Site`` (HTTP 403), non-JSON POST bodies (HTTP 415), and
@@ -30,14 +30,16 @@ import logging
 import math
 import multiprocessing as mp
 import os
+import queue
 import re
 import shutil
 import stat
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -79,7 +81,11 @@ from robot_mem.memory.recovery import (
 )
 from robot_mem.memory.retriever import extract_spatial_relations
 from robot_mem.memory.schema import EpisodeMemoryRecord, FailureDiagnosis, RetrievedPatch
-from robot_mem.planner.providers import MockPlannerProvider, parse_nl_goal
+from robot_mem.planner.providers import (
+    MockPlannerProvider,
+    parse_multi_step_mission,
+    parse_nl_goal,
+)
 from robot_mem.planner.scene_graph import build_scene_graph
 from robot_mem.planner.system2 import (
     PlannerError,
@@ -93,6 +99,13 @@ from robot_mem.sim.safety import SafetyGate
 logger = logging.getLogger(__name__)
 
 STUDIO_VERSION = "0.4.0"
+STUDIO_CAMERA_WIDTH = 640
+STUDIO_CAMERA_HEIGHT = 480
+STUDIO_JPEG_QUALITY = 85
+STREAM_MIN_FRAME_INTERVAL_S = 0.05
+STREAM_CALLBACK_EVERY = 3
+STREAM_FRAME_QUEUE_MAXSIZE = 32
+STREAM_DRAIN_INTERVAL_S = 0.025
 MAX_FORCE_N = 120.0
 ALLOWED_ARMS: tuple[str, ...] = ("arm0", "arm1", "arm2", "arm3")
 ALL_SCENARIOS: tuple[ScenarioName, ...] = (
@@ -145,6 +158,7 @@ class CommandRequest(BaseModel):
     target_object: str | None = None
     destination: str | None = None
     max_steps: int = Field(default=8, ge=1, le=20)
+    reset_first: bool = False
 
 
 class PerturbRequest(BaseModel):
@@ -546,7 +560,7 @@ class LocalhostSecurityMiddleware:
 # ---------------------------------------------------------------------------
 
 
-def _encode_rgb_to_jpeg_bytes(rgb: np.ndarray, *, quality: int = 82) -> bytes:
+def _encode_rgb_to_jpeg_bytes(rgb: np.ndarray, *, quality: int = STUDIO_JPEG_QUALITY) -> bytes:
     buf = io.BytesIO()
     Image.fromarray(np.ascontiguousarray(rgb, dtype=np.uint8), mode="RGB").save(
         buf, format="JPEG", quality=quality
@@ -617,10 +631,16 @@ def _validate_scenario_goal(
     scenario: ScenarioName,
     target_object: str,
     destination: str,
+    *,
+    allow_cube_destination: bool = False,
 ) -> tuple[str, str]:
     if scenario == "multi_object_clutter":
         valid_targets = ("red_cube", "blue_cube", "green_cube")
-        valid_dests = ("bin", "sort_zone")
+        valid_dests = (
+            ("bin", "sort_zone", "red_cube", "blue_cube", "green_cube")
+            if allow_cube_destination
+            else ("bin", "sort_zone")
+        )
     else:
         valid_targets = ("red_cube",)
         valid_dests = ("bin",)
@@ -632,12 +652,13 @@ def _validate_scenario_goal(
                 f"allowed: {', '.join(valid_targets)}"
             ),
         )
-    if destination not in valid_dests:
+    if destination not in valid_dests or destination == target_object:
+        allowed_str = ", ".join(d for d in valid_dests if d != target_object)
         raise HTTPException(
             status_code=400,
             detail=(
-                f"destination {destination!r} is incompatible with scenario {scenario!r}; "
-                f"allowed: {', '.join(valid_dests)}"
+                f"destination {destination!r} is incompatible with scenario {scenario!r} "
+                f"and target_object {target_object!r}; allowed: {allowed_str}"
             ),
         )
     return target_object, destination
@@ -666,6 +687,7 @@ def _has_built_ui(ui_dist_dir: Path | None) -> bool:
 # ---------------------------------------------------------------------------
 
 _PROC_ADAPTER: SimAdapter | None = None
+_PROC_FRAME_QUEUE: Any = None
 
 
 def _proc_ensure_adapter(scenario: ScenarioName) -> SimAdapter:
@@ -680,10 +702,33 @@ def _proc_ensure_adapter(scenario: ScenarioName) -> SimAdapter:
     _PROC_ADAPTER = SimAdapter(
         viewer=False,
         scenario=scenario,
-        camera_height=240,
-        camera_width=320,
+        camera_height=STUDIO_CAMERA_HEIGHT,
+        camera_width=STUDIO_CAMERA_WIDTH,
     )
     return _PROC_ADAPTER
+
+
+def _proc_set_frame_queue(frame_queue: Any) -> None:
+    global _PROC_FRAME_QUEUE
+    _PROC_FRAME_QUEUE = frame_queue
+
+
+def _proc_push_live_frame(camera: str, step_index: int, jpeg_bytes: bytes) -> None:
+    q = _PROC_FRAME_QUEUE
+    if q is None:
+        return
+    item = ("frame", camera, int(step_index), jpeg_bytes)
+    try:
+        q.put_nowait(item)
+    except queue.Full:
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            q.put_nowait(item)
+        except queue.Full:
+            pass
 
 
 def _proc_reset(
@@ -696,6 +741,22 @@ def _proc_reset(
     adapter = _proc_ensure_adapter(scenario)
     st = adapter.reset(seed=seed, target_object=target_object, destination=destination)
     jpeg = _encode_rgb_to_jpeg_bytes(adapter.render_rgb(camera=camera))
+    return st.model_dump(), jpeg
+
+
+def _proc_set_goal(
+    target_object: str,
+    destination: str,
+    instruction: str | None,
+    camera: str,
+) -> tuple[dict[str, Any], bytes]:
+    assert _PROC_ADAPTER is not None
+    st = _PROC_ADAPTER.set_goal(
+        target_object=target_object,
+        destination=destination,
+        instruction=instruction,
+    )
+    jpeg = _encode_rgb_to_jpeg_bytes(_PROC_ADAPTER.render_rgb(camera=camera))
     return st.model_dump(), jpeg
 
 
@@ -714,9 +775,32 @@ def _proc_render_jpeg(camera: str) -> bytes:
 def _proc_execute_skill(
     skill_call_dict: dict[str, Any],
     camera: str,
+    step_index: int = 0,
 ) -> tuple[dict[str, Any], bytes]:
     assert _PROC_ADAPTER is not None
-    res = _PROC_ADAPTER.execute_skill(skill_call_dict)
+    last_emit = 0.0
+
+    def _on_sim_tick(_tick: int) -> None:
+        nonlocal last_emit
+        if _PROC_ADAPTER is None or _PROC_FRAME_QUEUE is None:
+            return
+        now = time.monotonic()
+        if last_emit != 0.0 and (now - last_emit) < STREAM_MIN_FRAME_INTERVAL_S:
+            return
+        last_emit = now
+        try:
+            rgb = _PROC_ADAPTER.render_rgb(camera=camera)
+            jpeg_bytes = _encode_rgb_to_jpeg_bytes(rgb)
+            _proc_push_live_frame(camera, step_index, jpeg_bytes)
+        except Exception:
+            pass
+
+    _PROC_ADAPTER.set_step_callback(_on_sim_tick, every=STREAM_CALLBACK_EVERY)
+    try:
+        res = _PROC_ADAPTER.execute_skill(skill_call_dict)
+    finally:
+        if _PROC_ADAPTER is not None:
+            _PROC_ADAPTER.set_step_callback(None)
     jpeg = _encode_rgb_to_jpeg_bytes(_PROC_ADAPTER.render_rgb(camera=camera))
     return res.model_dump(), jpeg
 
@@ -763,6 +847,124 @@ def _proc_run_ablation(
     )
 
 
+_WORKER_OPS: dict[str, Callable[..., Any]] = {
+    "reset": _proc_reset,
+    "set_goal": _proc_set_goal,
+    "get_state": _proc_get_state,
+    "render_jpeg": _proc_render_jpeg,
+    "execute_skill": _proc_execute_skill,
+    "perturb": _proc_perturb,
+    "close": _proc_close,
+    "run_ablation": _proc_run_ablation,
+}
+
+
+def _spawn_worker_main(cmd_q: Any, res_q: Any, frame_q: Any) -> None:
+    """Dedicated spawn worker process whose thread 0 owns macOS CGL MuJoCo rendering."""
+    _proc_set_frame_queue(frame_q)
+    try:
+        while True:
+            try:
+                msg = cmd_q.get()
+            except (EOFError, KeyboardInterrupt):
+                break
+            if not isinstance(msg, tuple) or len(msg) != 3:
+                continue
+            req_id, op_name, args = msg
+            if op_name == "__shutdown__":
+                try:
+                    _proc_close()
+                finally:
+                    res_q.put((req_id, True, None))
+                break
+            fn = _WORKER_OPS.get(op_name)
+            if fn is None:
+                res_q.put((req_id, False, f"Unknown worker op: {op_name!r}"))
+                continue
+            try:
+                out = fn(*args)
+                res_q.put((req_id, True, out))
+            except Exception as exc:
+                res_q.put((req_id, False, f"{type(exc).__name__}: {exc}"))
+    finally:
+        _proc_close()
+        _proc_set_frame_queue(None)
+
+
+class _SpawnSimWorker:
+    """Single-worker ``spawn`` process with a bounded live frame queue and clean shutdown."""
+
+    def __init__(self) -> None:
+        ctx = mp.get_context("spawn")
+        self._cmd_q: Any = ctx.Queue()
+        self._res_q: Any = ctx.Queue()
+        self.frame_queue: Any = ctx.Queue(maxsize=STREAM_FRAME_QUEUE_MAXSIZE)
+        self._ipc_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mujoco-ipc")
+        self._req_counter = 0
+        self._call_lock = threading.Lock()
+        self._closed = False
+        self._proc = ctx.Process(
+            target=_spawn_worker_main,
+            args=(self._cmd_q, self._res_q, self.frame_queue),
+            name="mujoco-studio-worker",
+            daemon=False,
+        )
+        self._proc.start()
+
+    def call_sync(self, op_name: str, *args: Any) -> Any:
+        with self._call_lock:
+            if self._closed or not self._proc.is_alive():
+                raise RuntimeError("MuJoCo spawn worker process is not running")
+            self._req_counter += 1
+            req_id = self._req_counter
+            self._cmd_q.put((req_id, op_name, args))
+            while True:
+                try:
+                    resp_id, ok, payload = self._res_q.get(timeout=0.2)
+                except queue.Empty:
+                    if not self._proc.is_alive():
+                        raise RuntimeError("MuJoCo spawn worker process exited unexpectedly")
+                    continue
+                if resp_id != req_id:
+                    continue
+                if not ok:
+                    raise RuntimeError(str(payload))
+                return payload
+
+    async def call(self, op_name: str, *args: Any) -> Any:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._ipc_executor, self.call_sync, op_name, *args)
+
+    def close_sync(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._proc.is_alive():
+                self._req_counter += 1
+                req_id = self._req_counter
+                try:
+                    self._cmd_q.put((req_id, "__shutdown__", ()))
+                    try:
+                        self._res_q.get(timeout=5.0)
+                    except queue.Empty:
+                        pass
+                except Exception:
+                    pass
+                self._proc.join(timeout=5.0)
+                if self._proc.is_alive():
+                    self._proc.terminate()
+                    self._proc.join(timeout=2.0)
+        finally:
+            self._ipc_executor.shutdown(wait=True)
+            for q in (self._cmd_q, self._res_q, self.frame_queue):
+                try:
+                    q.close()
+                    q.cancel_join_thread()
+                except Exception:
+                    pass
+
+
 # ---------------------------------------------------------------------------
 # Studio Runtime (Single-Thread / Spawn Affinity & WS Broadcaster)
 # ---------------------------------------------------------------------------
@@ -792,7 +994,8 @@ class _StudioRuntime:
         self._op_lock = asyncio.Lock()
         self._ws_clients: set[WebSocket] = set()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mujoco-studio")
-        self._proc_executor: ProcessPoolExecutor | None = None
+        self._spawn_worker: _SpawnSimWorker | None = None
+        self._frame_queue: Any = None
         self._sim_mode: Literal["main_thread", "thread_pool", "spawn_process"] = "thread_pool"
 
         self.db_path = validate_db_path(db_path)
@@ -804,6 +1007,7 @@ class _StudioRuntime:
         self._memory_store: EpisodicMemoryStore | None = None
         self._cached_state: StateResponse | None = None
         self._cached_jpeg: bytes = b""
+        self.latest_frame_b64: str = ""
         self._owns_temp_dir: Path | None = None
 
     @property
@@ -814,16 +1018,85 @@ class _StudioRuntime:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._executor, fn)
 
-    async def _run_sim(self, fn: Callable[..., Any], *args: Any) -> Any:
+    async def _run_sim(self, op_name: str, *args: Any) -> Any:
+        fn = _WORKER_OPS[op_name]
         if self._sim_mode == "main_thread":
             out = fn(*args)
             await asyncio.sleep(0)
             return out
-        loop = asyncio.get_running_loop()
         if self._sim_mode == "spawn_process":
-            assert self._proc_executor is not None
-            return await loop.run_in_executor(self._proc_executor, fn, *args)
+            assert self._spawn_worker is not None
+            return await self._spawn_worker.call(op_name, *args)
+        loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._executor, fn, *args)
+
+    def _clear_frame_queue(self) -> None:
+        q = self._frame_queue
+        if q is None:
+            return
+        for _ in range(STREAM_FRAME_QUEUE_MAXSIZE * 2):
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                break
+
+    async def _drain_frame_queue(self) -> int:
+        q = self._frame_queue
+        if q is None:
+            return 0
+        drained = 0
+        for _ in range(64):
+            try:
+                item = q.get_nowait()
+            except queue.Empty:
+                break
+            if not isinstance(item, tuple) or len(item) != 4 or item[0] != "frame":
+                continue
+            _, cam, step_idx, jpeg_bytes = item
+            if not isinstance(jpeg_bytes, (bytes, bytearray)) or not jpeg_bytes:
+                continue
+            raw_bytes = bytes(jpeg_bytes)
+            self._cached_jpeg = raw_bytes
+            frame_b64 = base64.b64encode(raw_bytes).decode("ascii")
+            self.latest_frame_b64 = frame_b64
+            if self._cached_state is not None:
+                self._cached_state = self._cached_state.model_copy(
+                    update={"frame_b64": frame_b64}
+                )
+            await self.broadcast(
+                "frame",
+                {
+                    "camera": str(cam),
+                    "frame_b64": frame_b64,
+                    "step_index": int(step_idx),
+                },
+            )
+            drained += 1
+        return drained
+
+    async def _execute_skill_with_streaming(
+        self,
+        call_dict: dict[str, Any],
+        *,
+        step_index: int,
+    ) -> tuple[dict[str, Any], bytes]:
+        self._clear_frame_queue()
+
+        async def _pump_frames() -> None:
+            while True:
+                await asyncio.sleep(STREAM_DRAIN_INTERVAL_S)
+                await self._drain_frame_queue()
+
+        pump_task = asyncio.create_task(_pump_frames())
+        try:
+            return await self._run_sim("execute_skill", call_dict, self.camera, step_index)
+        finally:
+            pump_task.cancel()
+            try:
+                await pump_task
+            except asyncio.CancelledError:
+                pass
+            await self._drain_frame_queue()
 
     def _ensure_store_sync(self) -> EpisodicMemoryStore:
         if self._memory_store is None:
@@ -839,6 +1112,7 @@ class _StudioRuntime:
     ) -> StateResponse:
         self._cached_jpeg = jpeg_bytes
         frame_b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+        self.latest_frame_b64 = frame_b64
         sg = build_scene_graph(scene_state)
         safety = SafetyTelemetry(
             ee_force_norm=float(scene_state.robot.ee_force_norm),
@@ -871,16 +1145,13 @@ class _StudioRuntime:
 
     async def startup(self) -> None:
         if sys.platform == "darwin":
-            if threading.current_thread() is threading.main_thread():
-                self._sim_mode = "main_thread"
-            else:
-                self._sim_mode = "spawn_process"
-                self._proc_executor = ProcessPoolExecutor(
-                    max_workers=1,
-                    mp_context=mp.get_context("spawn"),
-                )
+            self._sim_mode = "spawn_process"
+            self._spawn_worker = _SpawnSimWorker()
+            self._frame_queue = self._spawn_worker.frame_queue
         else:
             self._sim_mode = "thread_pool"
+            self._frame_queue = queue.Queue(maxsize=STREAM_FRAME_QUEUE_MAXSIZE)
+            await self._run_db(lambda: _proc_set_frame_queue(self._frame_queue))
 
         def _init_db() -> None:
             self._ensure_store_sync()
@@ -889,7 +1160,7 @@ class _StudioRuntime:
 
         await self._run_db(_init_db)
         st_dict, jpeg = await self._run_sim(
-            _proc_reset,
+            "reset",
             self.scenario,
             self.seed,
             self.target_object,
@@ -901,11 +1172,14 @@ class _StudioRuntime:
     async def shutdown(self) -> None:
         try:
             try:
-                await self._run_sim(_proc_close)
+                if self._sim_mode != "spawn_process":
+                    await self._run_sim("close")
             except Exception:
                 pass
 
             def _close_db() -> None:
+                if self._sim_mode == "thread_pool":
+                    _proc_set_frame_queue(None)
                 if self._memory_store is not None:
                     try:
                         self._memory_store.close()
@@ -914,9 +1188,10 @@ class _StudioRuntime:
 
             await self._run_db(_close_db)
         finally:
-            if self._proc_executor is not None:
-                self._proc_executor.shutdown(wait=True)
-                self._proc_executor = None
+            if self._spawn_worker is not None:
+                self._spawn_worker.close_sync()
+                self._spawn_worker = None
+            self._frame_queue = None
             self._executor.shutdown(wait=True)
             if self._owns_temp_dir is not None:
                 shutil.rmtree(self._owns_temp_dir, ignore_errors=True)
@@ -944,7 +1219,7 @@ class _StudioRuntime:
     async def get_state(self) -> StateResponse:
         if self._cached_state is not None:
             return self._cached_state
-        st_dict, jpeg = await self._run_sim(_proc_get_state, self.camera)
+        st_dict, jpeg = await self._run_sim("get_state", self.camera)
         return self._make_snapshot(SceneState.model_validate(st_dict), jpeg, running=self._busy)
 
     async def get_frame_jpeg(self, camera: str) -> bytes:
@@ -955,7 +1230,7 @@ class _StudioRuntime:
             )
         if self.busy and self._cached_jpeg:
             return self._cached_jpeg
-        return await self._run_sim(_proc_render_jpeg, camera)
+        return await self._run_sim("render_jpeg", camera)
 
     async def reset(self, req: ResetRequest) -> StateResponse:
         self._check_not_busy()
@@ -994,7 +1269,7 @@ class _StudioRuntime:
                 self.retrieved_patches = []
 
                 st_dict, jpeg = await self._run_sim(
-                    _proc_reset,
+                    "reset",
                     self.scenario,
                     self.seed,
                     self.target_object,
@@ -1015,7 +1290,7 @@ class _StudioRuntime:
         async with self._op_lock:
             self._busy = True
             try:
-                outcome, st_dict, jpeg = await self._run_sim(_proc_perturb, req.kind, self.camera)
+                outcome, st_dict, jpeg = await self._run_sim("perturb", req.kind, self.camera)
                 snap = self._make_snapshot(
                     SceneState.model_validate(st_dict), jpeg, running=False
                 )
@@ -1078,7 +1353,7 @@ class _StudioRuntime:
 
                 cleared = await self._run_db(_do_clear)
                 self.retrieved_patches = []
-                st_dict, jpeg = await self._run_sim(_proc_get_state, self.camera)
+                st_dict, jpeg = await self._run_sim("get_state", self.camera)
                 snap = self._make_snapshot(
                     SceneState.model_validate(st_dict), jpeg, running=False
                 )
@@ -1090,22 +1365,72 @@ class _StudioRuntime:
 
     async def run_command(self, req: CommandRequest) -> EpisodeTraceResponse:
         self._check_not_busy()
-        target_scenario: ScenarioName = req.scenario or self.scenario
+        mission_stages = parse_multi_step_mission(req.instruction)
+        is_multi_step = mission_stages is not None
+        if is_multi_step:
+            assert mission_stages is not None
+            if req.scenario is not None and req.scenario != "multi_object_clutter":
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Multi-step missions require scenario 'multi_object_clutter', "
+                        f"got {req.scenario!r}"
+                    ),
+                )
+            target_scenario: ScenarioName = "multi_object_clutter"
+            stages: list[tuple[str, str]] = list(mission_stages)
+            for st_target, st_dest in stages:
+                _validate_scenario_goal(
+                    target_scenario,
+                    st_target,
+                    st_dest,
+                    allow_cube_destination=True,
+                )
+            should_reset = bool(req.reset_first) or (target_scenario != self.scenario)
+        else:
+            target_scenario = req.scenario or self.scenario
+            nl_target, nl_dest = parse_nl_goal(req.instruction)
+            chosen_target = (
+                req.target_object
+                or nl_target
+                or (
+                    self.target_object
+                    if target_scenario == "multi_object_clutter"
+                    else "red_cube"
+                )
+            )
+            chosen_dest = (
+                req.destination
+                or nl_dest
+                or (self.destination if target_scenario == "multi_object_clutter" else "bin")
+            )
+            _validate_scenario_goal(
+                target_scenario,
+                chosen_target,
+                chosen_dest,
+                allow_cube_destination=True,
+            )
+            stages = [(chosen_target, chosen_dest)]
+            should_reset = bool(req.reset_first) or (
+                req.scenario is not None and req.scenario != self.scenario
+            )
+
+        # Assign non-overlapping side-by-side X slots when a multi-step mission places
+        # multiple cubes into the same static zone (e.g. red_cube + green_cube into bin).
+        stage_slot_offsets: list[float | None] = [None] * len(stages)
+        if is_multi_step:
+            zone_indices: dict[str, list[int]] = {}
+            for idx, (_, st_dest) in enumerate(stages):
+                if st_dest in ("bin", "sort_zone"):
+                    zone_indices.setdefault(st_dest, []).append(idx)
+            for idxs in zone_indices.values():
+                count = len(idxs)
+                if count >= 2:
+                    for pos, stage_i in enumerate(idxs):
+                        frac = (pos / (count - 1)) * 2.0 - 1.0  # -1.0 .. +1.0
+                        stage_slot_offsets[stage_i] = round(0.032 * frac, 4)
+
         target_arm: ArmName = req.arm or self.arm
-
-        nl_target, nl_dest = parse_nl_goal(req.instruction)
-        chosen_target = (
-            req.target_object
-            or nl_target
-            or (self.target_object if target_scenario == "multi_object_clutter" else "red_cube")
-        )
-        chosen_dest = (
-            req.destination
-            or nl_dest
-            or (self.destination if target_scenario == "multi_object_clutter" else "bin")
-        )
-        _validate_scenario_goal(target_scenario, chosen_target, chosen_dest)
-
         use_memory = target_arm in ("arm2", "arm3")
         use_reflect = target_arm in ("arm1", "arm2", "arm3")
         use_residual = target_arm == "arm3" and self._residual_policy is not None
@@ -1115,303 +1440,398 @@ class _StudioRuntime:
             try:
                 self.scenario = target_scenario
                 self.arm = target_arm
-                self.target_object = chosen_target
-                self.destination = chosen_dest
+                first_target, first_dest = stages[0]
+                self.target_object = first_target
+                self.destination = first_dest
                 self.trial += 1
                 self.steps = []
                 self.last_diagnosis = None
                 self.retrieved_patches = []
 
-                st_dict, init_jpeg = await self._run_sim(
-                    _proc_reset,
-                    self.scenario,
-                    self.seed,
-                    self.target_object,
-                    self.destination,
-                    self.camera,
-                )
-                state = SceneState.model_validate(st_dict)
-
-                proactive_patches: list[RetrievedPatch] = []
-                updated_at_map: dict[str, str] = {}
-                if use_memory and not state.goal.success:
-                    init_sg = build_scene_graph(state)
-
-                    def _proactive() -> tuple[list[RetrievedPatch], dict[str, str]]:
-                        store = self._ensure_store_sync()
-                        patches_found = MemoryRetriever(store).retrieve(
-                            init_sg,
-                            scenario=self.scenario,
-                            top_k=3,
-                        )
-                        ts_map = {
-                            rec.episode_id: rec.updated_at
-                            for rec in store.list_verified_candidates(scenario=self.scenario)
-                        }
-                        return patches_found, ts_map
-
-                    proactive_patches, ts_map = await self._run_db(_proactive)
-                    updated_at_map.update(ts_map)
-                self.retrieved_patches = [
-                    _serialize_memory_item(p, updated_at=updated_at_map.get(p.episode_id, ""))
-                    for p in proactive_patches
-                ]
-                init_snap = self._make_snapshot(state, init_jpeg, running=True)
-                await self.broadcast("state", init_snap.model_dump())
-
                 provider = MockPlannerProvider(naive_baseline=True)
                 planner = System2Planner(provider=provider)
                 diagnostician = FailureDiagnostician() if use_reflect else None
 
-                history: list[SkillResult] = []
-                last_error = None
-                last_verifier_signal = "ok"
+                all_history: list[SkillResult] = []
+                all_shown_patch_ids: list[str] = []
+                all_consolidated_ids: list[str] = []
                 had_failure = False
-                task_success = bool(state.goal.success)
+                overall_success = True
                 episode_violations = 0
                 residual_applied_steps = 0
                 episode_error: str | None = None
+                global_step_idx = 0
 
-                active_patches: list[RetrievedPatch] = list(proactive_patches)
-                retrieved_patch_map: dict[str, RetrievedPatch] = {
-                    p.episode_id: p for p in proactive_patches
-                }
-                shown_patch_ids: list[str] = []
-                applied_patch_ids: set[str] = set()
-                reuse_outcomes: dict[str, bool] = {}
-                failed_reused_ids: set[str] = set()
-                pending_consolidations: list[PendingConsolidation] = []
-
-                for step_idx in range(req.max_steps):
-                    if state.goal.success:
-                        task_success = True
-                        break
-
-                    try:
-                        skill_call, raw_meta = await planner.plan_next(
-                            state,
-                            history,
-                            last_error=last_error,
-                            retrieved_patches=active_patches if active_patches else None,
-                        )
-                    except PlannerError as exc:
-                        episode_error = str(exc)
-                        await self.broadcast("error", {"detail": episode_error})
-                        break
-
-                    step_meta = _sanitize_utf8_value(raw_meta) if raw_meta else {}
-
-                    for p in active_patches:
-                        if p.episode_id in retrieved_patch_map and p.episode_id not in shown_patch_ids:
-                            shown_patch_ids.append(p.episode_id)
-
-                    base_call_dict = skill_call.model_dump()
-                    sg_before = build_scene_graph(state)
-                    call_to_run = skill_call
-                    step_residual_applied = False
-                    if use_residual and self._residual_policy is not None:
-                        try:
-                            call_to_run = self._residual_policy.refine_skill_call(
-                                skill_call,
-                                state,
-                                scene_graph=sg_before,
-                                last_verifier_signal=last_verifier_signal,
-                                step_index=step_idx,
-                                max_steps=req.max_steps,
-                                safety_gate=self._safety_gate,
-                            )
-                            residual_applied_steps += 1
-                            step_residual_applied = True
-                        except ValueError:
-                            pass
-
-                    call_dict = call_to_run.model_dump()
-                    res_dict, step_jpeg = await self._run_sim(
-                        _proc_execute_skill, call_dict, self.camera
+                if should_reset:
+                    reset_dest = first_dest if first_dest in ("bin", "sort_zone") else "bin"
+                    st_dict, init_jpeg = await self._run_sim(
+                        "reset",
+                        self.scenario,
+                        self.seed,
+                        first_target,
+                        reset_dest,
+                        self.camera,
                     )
-                    result = SkillResult.model_validate(res_dict)
-                    history.append(result)
-                    last_verifier_signal = str(result.verifier_signal)
-
-                    for pending_item in pending_consolidations:
-                        cand_patch = pending_item.diagnosis.candidate_patch
-                        matched_call = (
-                            call_dict
-                            if skill_applied_patch(call_dict, cand_patch)
-                            else (
-                                base_call_dict
-                                if use_residual
-                                and skill_applied_patch(base_call_dict, cand_patch)
-                                else call_dict
-                            )
+                    if reset_dest != first_dest:
+                        stage0_inst = None if is_multi_step else req.instruction
+                        st_dict, init_jpeg = await self._run_sim(
+                            "set_goal",
+                            first_target,
+                            first_dest,
+                            stage0_inst,
+                            self.camera,
                         )
-                        pending_item.post_diagnosis_skills.append((matched_call, bool(result.ok)))
-                        if result.ok and skill_applied_patch(matched_call, cand_patch):
-                            pending_item.effect_verified = True
+                else:
+                    stage0_inst = None if is_multi_step else req.instruction
+                    st_dict, init_jpeg = await self._run_sim(
+                        "set_goal",
+                        first_target,
+                        first_dest,
+                        stage0_inst,
+                        self.camera,
+                    )
+                state = SceneState.model_validate(st_dict)
 
-                    for p in active_patches:
-                        if p.episode_id in retrieved_patch_map and (
-                            skill_applied_patch(call_dict, p.recovery_patch)
-                            or (
-                                use_residual
-                                and skill_applied_patch(base_call_dict, p.recovery_patch)
-                            )
-                        ):
-                            applied_patch_ids.add(p.episode_id)
+                for stage_i, (stage_target, stage_dest) in enumerate(stages):
+                    self.target_object = stage_target
+                    self.destination = stage_dest
+                    slot_offset_x = stage_slot_offsets[stage_i]
 
-                    if result.status == "REJECTED_BY_SAFETY" or result.safety_error is not None:
-                        episode_violations += 1
-                        self.violations_total += 1
-                    if not result.ok:
-                        had_failure = True
-                        last_error = result.safety_error
-                    else:
-                        last_error = None
-
-                    step_diag: dict[str, Any] | None = None
-                    if not result.ok:
-                        sig_raw = result.verifier_signal
-                        sig: VerifierSignal = (
-                            sig_raw
-                            if sig_raw in VERIFIER_SIGNALS
-                            else "runtime_exception"  # type: ignore[assignment]
+                    if stage_i > 0:
+                        st_dict, init_jpeg = await self._run_sim(
+                            "set_goal",
+                            stage_target,
+                            stage_dest,
+                            None,
+                            self.camera,
                         )
+                        state = SceneState.model_validate(st_dict)
+
+                    proactive_patches: list[RetrievedPatch] = []
+                    updated_at_map: dict[str, str] = {}
+                    # Only run proactive retrieval on Stage 0 so Stage 1+ never replays
+                    # a cleared obstacle patch against an unblocked cube.
+                    if use_memory and stage_i == 0 and not state.goal.success:
+                        init_sg = build_scene_graph(state)
+
+                        def _proactive() -> tuple[list[RetrievedPatch], dict[str, str]]:
+                            store = self._ensure_store_sync()
+                            patches_found = MemoryRetriever(store).retrieve(
+                                init_sg,
+                                scenario=self.scenario,
+                                top_k=3,
+                            )
+                            ts_map = {
+                                rec.episode_id: rec.updated_at
+                                for rec in store.list_verified_candidates(scenario=self.scenario)
+                            }
+                            return patches_found, ts_map
+
+                        proactive_patches, ts_map = await self._run_db(_proactive)
+                        updated_at_map.update(ts_map)
+                    self.retrieved_patches = [
+                        _serialize_memory_item(
+                            p, updated_at=updated_at_map.get(p.episode_id, "")
+                        )
+                        for p in proactive_patches
+                    ]
+                    init_snap = self._make_snapshot(state, init_jpeg, running=True)
+                    await self.broadcast("state", init_snap.model_dump())
+
+                    history: list[SkillResult] = []
+                    last_error = None
+                    last_verifier_signal = "ok"
+                    stage_success = bool(state.goal.success)
+
+                    active_patches: list[RetrievedPatch] = list(proactive_patches)
+                    retrieved_patch_map: dict[str, RetrievedPatch] = {
+                        p.episode_id: p for p in proactive_patches
+                    }
+                    shown_patch_ids: list[str] = []
+                    applied_patch_ids: set[str] = set()
+                    reuse_outcomes: dict[str, bool] = {}
+                    failed_reused_ids: set[str] = set()
+                    pending_consolidations: list[PendingConsolidation] = []
+
+                    for stage_step_idx in range(req.max_steps):
+                        if state.goal.success:
+                            stage_success = True
+                            break
+
+                        try:
+                            skill_call, raw_meta = await planner.plan_next(
+                                state,
+                                history,
+                                last_error=last_error,
+                                retrieved_patches=active_patches if active_patches else None,
+                            )
+                        except PlannerError as exc:
+                            episode_error = str(exc)
+                            await self.broadcast("error", {"detail": episode_error})
+                            break
+
+                        step_meta = _sanitize_utf8_value(raw_meta) if raw_meta else {}
+
                         for p in active_patches:
                             if (
                                 p.episode_id in retrieved_patch_map
-                                and p.episode_id in applied_patch_ids
-                                and p.verifier_signal == sig
-                                and p.episode_id not in failed_reused_ids
+                                and p.episode_id not in shown_patch_ids
                             ):
-                                reuse_outcomes[p.episode_id] = False
-                                failed_reused_ids.add(p.episode_id)
+                                shown_patch_ids.append(p.episode_id)
 
-                        post_sg = build_scene_graph(result.state_after)
-                        recovered: list[RetrievedPatch] = []
-                        if use_memory:
-                            def _reactive_retrieve() -> tuple[list[RetrievedPatch], dict[str, str]]:
-                                store = self._ensure_store_sync()
-                                found = MemoryRetriever(store).retrieve(
-                                    post_sg,
-                                    scenario=self.scenario,
-                                    skill_name=call_to_run.skill,
-                                    verifier_signal=sig,
-                                    top_k=3,
+                        base_call_dict = skill_call.model_dump()
+                        sg_before = build_scene_graph(state)
+                        call_to_run = skill_call
+                        step_residual_applied = False
+                        if use_residual and self._residual_policy is not None:
+                            try:
+                                call_to_run = self._residual_policy.refine_skill_call(
+                                    skill_call,
+                                    state,
+                                    scene_graph=sg_before,
+                                    last_verifier_signal=last_verifier_signal,
+                                    step_index=stage_step_idx,
+                                    max_steps=req.max_steps,
+                                    safety_gate=self._safety_gate,
                                 )
-                                ts_map = {
-                                    rec.episode_id: rec.updated_at
-                                    for rec in store.list_verified_candidates(scenario=self.scenario)
-                                }
-                                return found, ts_map
+                                residual_applied_steps += 1
+                                step_residual_applied = True
+                            except ValueError:
+                                pass
 
-                            cands, reactive_ts_map = await self._run_db(_reactive_retrieve)
-                            updated_at_map.update(reactive_ts_map)
-                            recovered = [
-                                c for c in cands if c.episode_id not in failed_reused_ids
+                        call_dict = call_to_run.model_dump()
+                        if (
+                            slot_offset_x is not None
+                            and call_dict.get("skill") == "place"
+                            and call_dict.get("destination") == stage_dest
+                            and call_dict.get("target_xyz") is None
+                            and stage_dest in state.objects
+                        ):
+                            dest_obj = state.objects[stage_dest]
+                            dest_top_z = float(dest_obj.pos_xyz[2]) + 0.5 * float(
+                                dest_obj.bbox_xyz[2]
+                            )
+                            call_dict["target_xyz"] = [
+                                float(dest_obj.pos_xyz[0]) + slot_offset_x,
+                                float(dest_obj.pos_xyz[1]),
+                                dest_top_z,
                             ]
 
-                        if recovered:
-                            active_patches = recovered
-                            for p in recovered:
-                                retrieved_patch_map[p.episode_id] = p
-                        elif diagnostician is not None:
-                            diag = diagnostician.diagnose(
-                                post_sg,
-                                scenario=self.scenario,
-                                failed_skill=call_to_run,
-                                verifier_signal=sig,
-                                safety_error=result.safety_error,
+                        res_dict, step_jpeg = await self._execute_skill_with_streaming(
+                            call_dict, step_index=global_step_idx
+                        )
+                        result = SkillResult.model_validate(res_dict)
+                        history.append(result)
+                        all_history.append(result)
+                        last_verifier_signal = str(result.verifier_signal)
+
+                        for pending_item in pending_consolidations:
+                            cand_patch = pending_item.diagnosis.candidate_patch
+                            matched_call = (
+                                call_dict
+                                if skill_applied_patch(call_dict, cand_patch)
+                                else (
+                                    base_call_dict
+                                    if use_residual
+                                    and skill_applied_patch(base_call_dict, cand_patch)
+                                    else call_dict
+                                )
                             )
-                            if diag is not None:
-                                step_diag = _serialize_diagnosis(diag)
-                                self.last_diagnosis = step_diag
-                                updated_at_map[diag.candidate_patch.patch_id] = (
-                                    datetime.now(timezone.utc).isoformat()
+                            pending_item.post_diagnosis_skills.append(
+                                (matched_call, bool(result.ok))
+                            )
+                            if result.ok and skill_applied_patch(matched_call, cand_patch):
+                                pending_item.effect_verified = True
+
+                        for p in active_patches:
+                            if p.episode_id in retrieved_patch_map and (
+                                skill_applied_patch(call_dict, p.recovery_patch)
+                                or (
+                                    use_residual
+                                    and skill_applied_patch(base_call_dict, p.recovery_patch)
                                 )
-                                pending_consolidations.append(
-                                    PendingConsolidation(
+                            ):
+                                applied_patch_ids.add(p.episode_id)
+
+                        if (
+                            result.status == "REJECTED_BY_SAFETY"
+                            or result.safety_error is not None
+                        ):
+                            episode_violations += 1
+                            self.violations_total += 1
+                        if not result.ok:
+                            had_failure = True
+                            last_error = result.safety_error
+                        else:
+                            last_error = None
+
+                        step_diag: dict[str, Any] | None = None
+                        if not result.ok:
+                            sig_raw = result.verifier_signal
+                            sig: VerifierSignal = (
+                                sig_raw
+                                if sig_raw in VERIFIER_SIGNALS
+                                else "runtime_exception"  # type: ignore[assignment]
+                            )
+                            for p in active_patches:
+                                if (
+                                    p.episode_id in retrieved_patch_map
+                                    and p.episode_id in applied_patch_ids
+                                    and p.verifier_signal == sig
+                                    and p.episode_id not in failed_reused_ids
+                                ):
+                                    reuse_outcomes[p.episode_id] = False
+                                    failed_reused_ids.add(p.episode_id)
+
+                            post_sg = build_scene_graph(result.state_after)
+                            recovered: list[RetrievedPatch] = []
+                            if use_memory:
+                                def _reactive_retrieve() -> tuple[
+                                    list[RetrievedPatch], dict[str, str]
+                                ]:
+                                    store = self._ensure_store_sync()
+                                    found = MemoryRetriever(store).retrieve(
+                                        post_sg,
                                         scenario=self.scenario,
-                                        task_name=f"{self.scenario}_pick_place",
-                                        instruction=result.state_after.goal.instruction,
-                                        object_tags=sorted(post_sg.get("objects", {}).keys()),
-                                        spatial_relations=extract_spatial_relations(post_sg),
-                                        failed_skill_name=call_to_run.skill,
-                                        failed_skill_args=call_dict,
-                                        diagnosis=diag,
+                                        skill_name=call_to_run.skill,
+                                        verifier_signal=sig,
+                                        top_k=3,
                                     )
-                                )
-                                active_patches = [
-                                    RetrievedPatch(
-                                        episode_id=diag.candidate_patch.patch_id,
-                                        scenario=self.scenario,
-                                        verifier_signal=diag.verifier_signal,
-                                        failed_skill_name=call_to_run.skill,
-                                        root_cause=diag.root_cause,
-                                        recovery_patch=diag.candidate_patch,
-                                        uses=1,
-                                        success_rate_on_reuse=1.0,
-                                        vec_sim=1.0,
-                                        object_overlap=1.0,
-                                        score=1.0,
-                                    )
+                                    ts_map = {
+                                        rec.episode_id: rec.updated_at
+                                        for rec in store.list_verified_candidates(
+                                            scenario=self.scenario
+                                        )
+                                    }
+                                    return found, ts_map
+
+                                cands, reactive_ts_map = await self._run_db(_reactive_retrieve)
+                                updated_at_map.update(reactive_ts_map)
+                                recovered = [
+                                    c for c in cands if c.episode_id not in failed_reused_ids
                                 ]
 
-                    self.retrieved_patches = [
-                        _serialize_memory_item(p, updated_at=updated_at_map.get(p.episode_id, ""))
-                        for p in active_patches
-                    ]
-                    step_rec = StepRecord(
-                        step_index=step_idx,
-                        skill_call=call_dict,
-                        ok=bool(result.ok),
-                        status=str(result.status),
-                        verifier_signal=str(result.verifier_signal),
-                        steps_taken=int(result.steps_taken),
-                        duration_ms=round(float(result.duration_ms), 2),
-                        task_success=bool(result.task_success),
-                        safety_error=(
-                            result.safety_error.model_dump()
-                            if result.safety_error is not None
-                            else None
-                        ),
-                        diagnosis=step_diag,
-                        reused_patch_ids=list(shown_patch_ids),
-                        provider_meta=step_meta,
-                        residual_applied=step_residual_applied,
-                    )
-                    self.steps.append(step_rec)
-                    step_snap = self._make_snapshot(
-                        result.state_after, step_jpeg, running=True
-                    )
+                            if recovered:
+                                active_patches = recovered
+                                for p in recovered:
+                                    retrieved_patch_map[p.episode_id] = p
+                            elif diagnostician is not None:
+                                diag = diagnostician.diagnose(
+                                    post_sg,
+                                    scenario=self.scenario,
+                                    failed_skill=call_to_run,
+                                    verifier_signal=sig,
+                                    safety_error=result.safety_error,
+                                )
+                                if diag is not None:
+                                    step_diag = _serialize_diagnosis(diag)
+                                    self.last_diagnosis = step_diag
+                                    updated_at_map[diag.candidate_patch.patch_id] = (
+                                        datetime.now(timezone.utc).isoformat()
+                                    )
+                                    pending_consolidations.append(
+                                        PendingConsolidation(
+                                            scenario=self.scenario,
+                                            task_name=f"{self.scenario}_pick_place",
+                                            instruction=result.state_after.goal.instruction,
+                                            object_tags=sorted(post_sg.get("objects", {}).keys()),
+                                            spatial_relations=extract_spatial_relations(post_sg),
+                                            failed_skill_name=call_to_run.skill,
+                                            failed_skill_args=call_dict,
+                                            diagnosis=diag,
+                                        )
+                                    )
+                                    active_patches = [
+                                        RetrievedPatch(
+                                            episode_id=diag.candidate_patch.patch_id,
+                                            scenario=self.scenario,
+                                            verifier_signal=diag.verifier_signal,
+                                            failed_skill_name=call_to_run.skill,
+                                            root_cause=diag.root_cause,
+                                            recovery_patch=diag.candidate_patch,
+                                            uses=1,
+                                            success_rate_on_reuse=1.0,
+                                            vec_sim=1.0,
+                                            object_overlap=1.0,
+                                            score=1.0,
+                                        )
+                                    ]
 
-                    await self.broadcast("step", step_rec.model_dump())
-                    await self.broadcast(
-                        "frame", {"frame_b64": step_snap.frame_b64, "camera": self.camera}
-                    )
-                    await self.broadcast("state", step_snap.model_dump())
-
-                    state = result.state_after
-                    task_success = bool(state.goal.success or result.task_success)
-                    if task_success:
-                        break
-
-                consolidated_ids: list[str] = []
-                if use_memory and episode_error is None:
-                    def _consolidate() -> list[str]:
-                        store = self._ensure_store_sync()
-                        for pid in shown_patch_ids:
-                            outcome = reuse_outcomes.get(pid, task_success)
-                            store.record_reuse_outcome(pid, succeeded=outcome)
-                        return consolidate_pending_patches(
-                            store,
-                            pending_consolidations,
-                            task_success=task_success,
-                            reused_patch_ids=shown_patch_ids,
+                        self.retrieved_patches = [
+                            _serialize_memory_item(
+                                p, updated_at=updated_at_map.get(p.episode_id, "")
+                            )
+                            for p in active_patches
+                        ]
+                        step_rec = StepRecord(
+                            step_index=global_step_idx,
+                            skill_call=call_dict,
+                            ok=bool(result.ok),
+                            status=str(result.status),
+                            verifier_signal=str(result.verifier_signal),
+                            steps_taken=int(result.steps_taken),
+                            duration_ms=round(float(result.duration_ms), 2),
+                            task_success=bool(result.task_success),
+                            safety_error=(
+                                result.safety_error.model_dump()
+                                if result.safety_error is not None
+                                else None
+                            ),
+                            diagnosis=step_diag,
+                            reused_patch_ids=list(shown_patch_ids),
+                            provider_meta=step_meta,
+                            residual_applied=step_residual_applied,
+                        )
+                        self.steps.append(step_rec)
+                        step_snap = self._make_snapshot(
+                            result.state_after, step_jpeg, running=True
                         )
 
-                    consolidated_ids = await self._run_db(_consolidate)
+                        await self.broadcast("step", step_rec.model_dump())
+                        await self.broadcast(
+                            "frame",
+                            {
+                                "frame_b64": step_snap.frame_b64,
+                                "camera": self.camera,
+                                "step_index": global_step_idx,
+                            },
+                        )
+                        await self.broadcast("state", step_snap.model_dump())
 
-                final_st_dict, final_jpeg = await self._run_sim(_proc_get_state, self.camera)
+                        global_step_idx += 1
+                        state = result.state_after
+                        stage_success = bool(state.goal.success or result.task_success)
+                        if stage_success:
+                            break
+
+                    if use_memory and episode_error is None:
+                        def _consolidate() -> list[str]:
+                            store = self._ensure_store_sync()
+                            for pid in shown_patch_ids:
+                                outcome = reuse_outcomes.get(pid, stage_success)
+                                store.record_reuse_outcome(pid, succeeded=outcome)
+                            return consolidate_pending_patches(
+                                store,
+                                pending_consolidations,
+                                task_success=stage_success,
+                                reused_patch_ids=shown_patch_ids,
+                            )
+
+                        stage_consolidated = await self._run_db(_consolidate)
+                        for pid in stage_consolidated:
+                            if pid not in all_consolidated_ids:
+                                all_consolidated_ids.append(pid)
+
+                    for pid in shown_patch_ids:
+                        if pid not in all_shown_patch_ids:
+                            all_shown_patch_ids.append(pid)
+
+                    if not stage_success or episode_error is not None:
+                        overall_success = False
+                        break
+
+                task_success = bool(overall_success and episode_error is None)
+                final_st_dict, final_jpeg = await self._run_sim("get_state", self.camera)
                 final_snap = self._make_snapshot(
                     SceneState.model_validate(final_st_dict), final_jpeg, running=False
                 )
@@ -1431,10 +1851,10 @@ class _StudioRuntime:
             first_try_success=bool(task_success and not had_failure),
             had_failure=had_failure,
             recovered_after_failure=bool(had_failure and task_success),
-            steps_executed=len(history),
+            steps_executed=len(all_history),
             safety_violations=episode_violations,
-            reused_patch_ids=shown_patch_ids,
-            consolidated_patch_ids=consolidated_ids,
+            reused_patch_ids=all_shown_patch_ids,
+            consolidated_patch_ids=all_consolidated_ids,
             residual_policy_applied_steps=residual_applied_steps,
             steps=list(self.steps),
             state=final_snap,
@@ -1497,7 +1917,7 @@ class _StudioRuntime:
                     )
                 else:
                     await self._run_sim(
-                        _proc_run_ablation,
+                        "run_ablation",
                         str(self.ablation_dir),
                         scenarios,
                         req.trials,

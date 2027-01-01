@@ -27,6 +27,30 @@ import {
 } from "../types/studio";
 import { ViewportCanvas } from "./ViewportCanvas";
 
+const MISSION_PRESETS: ReadonlyArray<{
+  label: string;
+  instruction: string;
+  target: TargetObjectName;
+  destination: DestinationName;
+  scenario?: ScenarioName;
+}> = [
+  {
+    label: "Build 3-Cube Tower",
+    instruction: "Build a 3-cube tower: clear obstacle, stack blue on red and green on blue",
+    scenario: "multi_object_clutter",
+    target: "red_cube",
+    destination: "bin",
+  },
+  {
+    label: "Sort All Cubes",
+    instruction: "Sort all cubes into bin and sort_zone",
+    scenario: "multi_object_clutter",
+    target: "red_cube",
+    destination: "bin",
+  },
+  ...COMMAND_PRESETS,
+];
+
 interface MissionStageProps {
   state: StateResponse;
   isLiveMode: boolean;
@@ -136,7 +160,7 @@ export function MissionStage({
           {/* 1-Click Preset Chips */}
           <div className="flex flex-wrap items-center gap-1.5" aria-label="Command presets">
             <span className="text-[11px] font-medium text-[#8090A8]">Presets:</span>
-            {COMMAND_PRESETS.map((preset) => (
+            {MISSION_PRESETS.map((preset) => (
               <button
                 key={preset.label}
                 type="button"
