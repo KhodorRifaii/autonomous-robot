@@ -5,6 +5,9 @@
 [![Robosuite 1.5](https://img.shields.io/badge/robosuite-1.5-1D4ED8.svg)](https://robosuite.ai/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.162-009688.svg)](https://fastapi.tiangolo.com/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-22C55E.svg)](LICENSE)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Mission%20Control%20Studio-22D3EE.svg)](https://khodorrifaii.github.io/autonomous-robot/)
+
+**[Try the Interactive Mission Control Replay Demo (no install required)](https://khodorrifaii.github.io/autonomous-robot/)** — inspect the real MuJoCo failure-recovery split-screen, 3-cube tower stacking, mid-reach shove recovery, Brain X-Ray traces, and SafetyGate telemetry directly in your browser.
 
 An autonomous tabletop manipulation system that learns from execution failures across trials using a three-layer architecture: a Vision-Language Model (VLM) System-2 planner, a `sqlite-vec` episodic failure-recovery memory with REFLECT diagnosis, and a bounded Stable-Baselines3 (SB3) residual Reinforcement Learning (RL) policy gated by a fail-closed System-1 `SafetyGate`.
 
