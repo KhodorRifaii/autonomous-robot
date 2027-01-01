@@ -193,18 +193,18 @@ def _validate_provider_available(provider_name: ProviderName) -> None:
         return
     if provider_name == "gemini":
         detail = (
-            "Provider 'gemini' is not configured. Export GEMINI_API_KEY in your local terminal "
-            "and restart Studio."
+            "Provider 'gemini' is not configured. Export GEMINI_API_KEY in the Studio process "
+            "environment."
         )
     elif provider_name == "groq":
         detail = (
-            "Provider 'groq' is not configured. Export GROQ_API_KEY in your local terminal "
-            "and restart Studio."
+            "Provider 'groq' is not configured. Export GROQ_API_KEY in the Studio process "
+            "environment."
         )
     elif provider_name == "mlx_vlm":
         detail = (
             "Provider 'mlx_vlm' is not available. Install optional package 'mlx-vlm' on Apple "
-            "Silicon and restart Studio."
+            "Silicon in the Studio process environment."
         )
     else:
         detail = f"Provider {provider_name!r} is not available."
@@ -1518,6 +1518,7 @@ class _StudioRuntime:
         )
         next_provider: ProviderName = req.provider if req.provider is not None else self.provider
         _validate_provider_available(next_provider)
+        _build_planner_provider(next_provider)
         next_pip_wrist = bool(req.pip_wrist) if req.pip_wrist is not None else self.pip_wrist
         _validate_scenario_goal(next_scenario, next_target, next_dest)
 
@@ -1701,7 +1702,10 @@ class _StudioRuntime:
                 )
             )
             fallback_dest = (
-                self.destination if target_scenario == "multi_object_clutter" else "bin"
+                self.destination
+                if target_scenario == "multi_object_clutter"
+                and self.destination in ("bin", "sort_zone")
+                else "bin"
             )
             chosen_dest = req.destination or nl_dest or fallback_dest
             if (
@@ -1748,6 +1752,11 @@ class _StudioRuntime:
         prev_pip_wrist = self.pip_wrist
         prev_target = self.target_object
         prev_dest = self.destination
+        prev_instruction: str | None = None
+        if self._cached_state is not None:
+            raw_goal = self._cached_state.scene_state.get("goal")
+            if isinstance(raw_goal, dict) and isinstance(raw_goal.get("instruction"), str):
+                prev_instruction = raw_goal["instruction"]
         prev_trial = self.trial
         prev_steps = list(self.steps)
         prev_last_diagnosis = self.last_diagnosis
@@ -1921,16 +1930,61 @@ class _StudioRuntime:
                                 else 503
                             )
                             if global_step_idx == 0:
-                                self.scenario = prev_scenario
-                                self.arm = prev_arm
+                                restored_sim = False
+                                try:
+                                    if should_reset:
+                                        prev_reset_dest = (
+                                            prev_dest
+                                            if prev_dest in ("bin", "sort_zone")
+                                            else "bin"
+                                        )
+                                        r_st, r_jpeg, r_wrist_jpeg = await self._run_sim(
+                                            "reset",
+                                            prev_scenario,
+                                            self.seed,
+                                            prev_target,
+                                            prev_reset_dest,
+                                            self.camera,
+                                            prev_pip_wrist,
+                                        )
+                                        if prev_reset_dest != prev_dest:
+                                            r_st, r_jpeg, r_wrist_jpeg = await self._run_sim(
+                                                "set_goal",
+                                                prev_target,
+                                                prev_dest,
+                                                prev_instruction,
+                                                self.camera,
+                                                prev_pip_wrist,
+                                            )
+                                    else:
+                                        r_st, r_jpeg, r_wrist_jpeg = await self._run_sim(
+                                            "set_goal",
+                                            prev_target,
+                                            prev_dest,
+                                            prev_instruction,
+                                            self.camera,
+                                            prev_pip_wrist,
+                                        )
+                                    state = SceneState.model_validate(r_st)
+                                    current_jpeg = r_jpeg
+                                    current_wrist_jpeg = r_wrist_jpeg
+                                    restored_sim = True
+                                except Exception as restore_exc:
+                                    logger.warning(
+                                        "studio_step0_rollback_failed detail=%s",
+                                        _redact_secrets(str(restore_exc)),
+                                    )
                                 self.provider = prev_provider
-                                self.pip_wrist = prev_pip_wrist
-                                self.target_object = prev_target
-                                self.destination = prev_dest
                                 self.trial = prev_trial
                                 self.steps = prev_steps
                                 self.last_diagnosis = prev_last_diagnosis
                                 self.retrieved_patches = prev_retrieved_patches
+                                if restored_sim:
+                                    self.scenario = prev_scenario
+                                    self.arm = prev_arm
+                                    self.pip_wrist = prev_pip_wrist
+                                    self.target_object = prev_target
+                                    self.destination = prev_dest
                             err_snap = self._make_snapshot(
                                 state,
                                 current_jpeg,

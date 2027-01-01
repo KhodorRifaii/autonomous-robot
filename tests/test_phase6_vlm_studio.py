@@ -623,6 +623,39 @@ def test_pip_wrist_none_when_disabled_or_main_camera_is_wrist(tmp_path: Path) ->
         assert r_wrist.json()["camera"] == "robot0_eye_in_hand"
         assert r_wrist.json()["wrist_frame_b64"] is None
 
+        with client.websocket_connect(
+            "/ws/live",
+            headers={"Host": "127.0.0.1:8765", "Origin": "http://127.0.0.1:8765"},
+        ) as ws:
+            assert ws.receive_json()["payload"]["wrist_frame_b64"] is None
+            res_b: dict[str, Any] = {}
+
+            def _run_cmd_b() -> None:
+                r = client.post(
+                    "/api/command",
+                    headers=headers,
+                    json={"instruction": "Pick up red_cube and place it inside bin.", "max_steps": 4},
+                )
+                res_b["status"] = r.status_code
+                if r.status_code != 200:
+                    ws.close()
+
+            tb = threading.Thread(target=_run_cmd_b, daemon=True)
+            tb.start()
+            saw_frame_b = False
+            deadline_b = time.monotonic() + 60.0
+            while time.monotonic() < deadline_b:
+                msg = ws.receive_json()
+                if msg["type"] == "frame":
+                    saw_frame_b = True
+                    assert msg["payload"]["camera"] == "robot0_eye_in_hand"
+                    assert msg["payload"]["wrist_frame_b64"] is None
+                elif msg["type"] == "done":
+                    break
+            tb.join(timeout=30.0)
+            assert res_b["status"] == 200
+            assert saw_frame_b is True
+
 
 # ---------------------------------------------------------------------------
 # 4. Post-Stacking Single-Step Destination Fallback
@@ -673,3 +706,156 @@ def test_post_stacking_pick_up_blue_cube_falls_back_to_bin(tmp_path: Path) -> No
             },
         )
         assert r_bad.status_code == 400
+
+        # Post-tower: Pick up green_cube omitting destination must fall back to "bin" (no implicit stack)
+        r_tower2 = client.post(
+            "/api/command",
+            headers=headers,
+            json={"instruction": "Build a 3-cube tower", "arm": "arm2", "max_steps": 8},
+        )
+        assert r_tower2.status_code == 200
+        assert r_tower2.json()["destination"] == "blue_cube"
+
+        r_pick_green = client.post(
+            "/api/command",
+            headers=headers,
+            json={"instruction": "Pick up green_cube", "arm": "arm2", "max_steps": 6},
+        )
+        assert r_pick_green.status_code == 200, r_pick_green.text
+        assert r_pick_green.json()["target_object"] == "green_cube"
+        assert r_pick_green.json()["destination"] == "bin"
+
+
+# ---------------------------------------------------------------------------
+# 5. Phase 6A Round-2 Regression Tests (Rami + Ultron)
+# ---------------------------------------------------------------------------
+
+
+def test_step0_provider_error_restores_sim_scene_and_wrist_pip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from robot_mem.planner.providers import ProviderAuthError
+    from robot_mem.studio import server as server_mod
+
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaRollbackSecret12345")
+
+    class _AuthFailGemini:
+        name = "gemini"
+        model = "gemini-3.5-flash-lite"
+
+        async def generate_json(self, *args: Any, **kwargs: Any) -> tuple[str, dict[str, Any]]:
+            raise ProviderAuthError("bad key AIzaRollbackSecret12345", provider="gemini", status_code=400)
+
+    monkeypatch.setattr(server_mod, "GeminiProvider", _AuthFailGemini)
+
+    app = server_mod.create_studio_app(
+        port=8765,
+        default_scenario="clean",
+        db_path=tmp_path / "rollback_sim.db",
+        ablation_dir=tmp_path / "ablation",
+        allow_testserver=True,
+    )
+    headers = _studio_headers(8765)
+
+    with TestClient(app) as client:
+        before = client.get("/api/state", headers={"Host": "127.0.0.1:8765"}).json()
+        assert before["scenario"] == "clean"
+        assert before["pip_wrist"] is True
+        assert "blue_cube" not in before["scene_state"]["objects"]
+        assert isinstance(before["wrist_frame_b64"], str)
+
+        # Cross-scenario switch clean -> multi_object_clutter + pip_wrist=False fails at step 0
+        r_fail = client.post(
+            "/api/command",
+            headers=headers,
+            json={
+                "instruction": "Pick up blue_cube and place it in sort_zone",
+                "scenario": "multi_object_clutter",
+                "provider": "gemini",
+                "pip_wrist": False,
+            },
+        )
+        assert r_fail.status_code == 400
+        assert "AIzaRollbackSecret12345" not in r_fail.text
+
+        after = client.get("/api/state", headers={"Host": "127.0.0.1:8765"}).json()
+        assert after["running"] is False
+        assert after["scenario"] == "clean"
+        assert after["provider"] == "mock"
+        assert after["pip_wrist"] is True
+        assert after["trial"] == 0
+        assert "blue_cube" not in after["scene_state"]["objects"]
+        assert "red_cube" in after["scene_state"]["objects"]
+        assert isinstance(after["wrist_frame_b64"], str)
+        assert _decode_jpeg_size(base64.b64decode(after["wrist_frame_b64"])) == (160, 120)
+
+
+def test_reset_rejects_invalid_provider_model_id_with_400(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from robot_mem.studio.server import create_studio_app
+
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeModelCheck12345")
+    monkeypatch.setenv("GEMINI_MODEL", "bad/../traversal")
+
+    app = create_studio_app(
+        port=8765,
+        default_scenario="clean",
+        db_path=tmp_path / "reset_bad_model.db",
+        ablation_dir=tmp_path / "ablation",
+        allow_testserver=True,
+    )
+    headers = _studio_headers(8765)
+
+    with TestClient(app) as client:
+        r = client.post("/api/reset", headers=headers, json={"provider": "gemini"})
+        assert r.status_code == 400, r.text
+        assert "AIzaFakeModelCheck12345" not in r.text
+        assert "gemini" in r.json()["detail"].lower()
+
+        state = client.get("/api/state", headers={"Host": "127.0.0.1:8765"}).json()
+        assert state["provider"] == "mock"
+
+
+def test_system2_sanitize_snippet_scrubs_long_opaque_env_key_before_slicing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from robot_mem.planner.system2 import _sanitize_snippet
+
+    long_opaque_key = "opaque_secret_token_" + ("Z" * 260)
+    monkeypatch.setenv("GEMINI_API_KEY", long_opaque_key)
+
+    out = _sanitize_snippet(f"prefix {'a' * 10} {long_opaque_key}", max_len=240)
+    assert "opaque_secret_token_" not in out
+    assert "ZZZZZZZZZZ" not in out
+    assert "[REDACTED]" in out
+
+
+def test_unconfigured_provider_message_references_process_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from robot_mem.studio.server import create_studio_app
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    app = create_studio_app(
+        port=8765,
+        default_scenario="clean",
+        db_path=tmp_path / "msg_check.db",
+        ablation_dir=tmp_path / "ablation",
+        allow_testserver=True,
+    )
+    headers = _studio_headers(8765)
+
+    with TestClient(app) as client:
+        r = client.post("/api/reset", headers=headers, json={"provider": "gemini"})
+        assert r.status_code == 400
+        detail = r.json()["detail"]
+        assert "restart Studio" not in detail
+        assert "Studio process environment" in detail
