@@ -7,6 +7,9 @@ __pycache__/
 *.db
 *.mp4
 *.gif
+!ui/public/replays/*.mp4
+!docs/assets/hero_recovery.gif
+video/assets/
 outputs/
 artifacts/
 .DS_Store
