@@ -86,6 +86,14 @@ function buildReplayXRay(snapshot: ReplaySyncSnapshot): {
   const isViolated = activeEvent.violations_total > 0;
   const showFaultAsFail = seenEvents.some((e) => e.phase === "FAIL");
   const showFaultAsPerturb = seenEvents.some((e) => e.phase === "PERTURB");
+  let lastFaultSignal: string | null = null;
+  for (let i = seenEvents.length - 1; i >= 0; i -= 1) {
+    const ev = seenEvents[i];
+    if ((ev.phase === "FAIL" || ev.phase === "PERTURB") && ev.verifier_signal !== "ok") {
+      lastFaultSignal = ev.verifier_signal;
+      break;
+    }
+  }
 
   const getVisual = (
     id: XRayNodeId,
@@ -117,11 +125,9 @@ function buildReplayXRay(snapshot: ReplaySyncSnapshot): {
       id: "fault",
       label: showFaultAsPerturb ? "SHOVE" : "FAIL / SHOVE",
       sublabel: showFaultAsFail
-        ? activeEvent.verifier_signal !== "ok"
-          ? activeEvent.verifier_signal
-          : "Fault Detected"
+        ? lastFaultSignal ?? "Fault Detected"
         : showFaultAsPerturb
-          ? "Mid-Reach Nudge"
+          ? lastFaultSignal ?? "Mid-Reach Nudge"
           : isVerified
             ? "Clean Pass"
             : "Verifier Watch",
@@ -229,8 +235,9 @@ function buildLiveXRay(state: StateResponse): {
     if (!sc || typeof sc !== "object") return null;
     const name = typeof sc.skill === "string" ? sc.skill : "skill_call";
     const target = typeof sc.target === "string" ? sc.target : "";
-    const dest = typeof sc.destination === "string" ? ` → ${sc.destination}` : "";
-    return target ? `${name}(${target}${dest})` : name;
+    const destVal = typeof sc.destination === "string" ? sc.destination : "";
+    const args = target ? (destVal ? `${target} → ${destVal}` : target) : destVal;
+    return args ? `${name}(${args})` : name;
   })();
 
   const nodes: XRayNodeView[] = [

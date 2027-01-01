@@ -82,8 +82,9 @@ function formatSkillSummary(skillCall: StepRecord["skill_call"]): string {
         ? skillCall.name
         : "skill_call";
   const target = typeof skillCall.target === "string" ? skillCall.target : "";
-  const dest = typeof skillCall.destination === "string" ? ` → ${skillCall.destination}` : "";
-  return target ? `${name}(${target}${dest})` : name;
+  const destVal = typeof skillCall.destination === "string" ? skillCall.destination : "";
+  const args = target ? (destVal ? `${target} → ${destVal}` : target) : destVal;
+  return args ? `${name}(${args})` : name;
 }
 
 export function TelemetryDock({ state, replaySync = null, onOpenMemory }: TelemetryDockProps) {

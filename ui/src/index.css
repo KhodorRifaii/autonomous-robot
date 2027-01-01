@@ -105,6 +105,11 @@ select option {
   outline-offset: 2px;
 }
 
+/* Compound wrapper renders the single focus-within ring for the brain provider select */
+#brain-provider-select:focus-visible {
+  outline: none;
+}
+
 /* Skip link for keyboard navigation */
 .skip-link {
   position: absolute;

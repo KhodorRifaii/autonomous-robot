@@ -1,7 +1,7 @@
 import { useCallback, useState } from "react";
 import { AlertCircle, Cpu, Film, Terminal, X } from "lucide-react";
 import { AblationLabPanel } from "./components/AblationLabPanel";
-import { BrainXRayReplay } from "./components/BrainXRayBar";
+import { BrainXRayLive, BrainXRayReplay } from "./components/BrainXRayBar";
 import { MemoryBankPanel } from "./components/MemoryBankPanel";
 import { MissionStage } from "./components/MissionStage";
 import { ReplayTheater } from "./components/ReplayTheater";
@@ -142,7 +142,20 @@ export function App() {
               </div>
             </div>
 
-            {studio.missionSubMode === "replays" ? (
+            {studio.mode === "connecting" && !studio.hasExplicitStage ? (
+              <div
+                role="status"
+                aria-live="polite"
+                className="flex min-h-[160px] flex-col items-center justify-center gap-2 rounded-md border border-[#1E2633] bg-[#111620] px-4 py-8 text-center"
+              >
+                <span className="font-mono-tech text-xs font-medium text-[#22D3EE]">
+                  Probing local FastAPI backend on 127.0.0.1:8765…
+                </span>
+                <span className="text-[11px] text-[#8090A8]">
+                  Connecting live MuJoCo stream if available, or opening HD public replays automatically.
+                </span>
+              </div>
+            ) : studio.missionSubMode === "replays" ? (
               <>
                 {replaySync ? <BrainXRayReplay snapshot={replaySync} /> : null}
                 <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
@@ -159,27 +172,33 @@ export function App() {
                 </div>
               </>
             ) : (
-              <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-                <div className="min-w-0 lg:col-span-7">
-                  <MissionStage
-                    state={studio.studioState}
-                    isLiveMode={studio.mode === "live"}
-                    isLocked={studio.isLocked}
-                    onSwitchCamera={studio.switchCamera}
-                    onTogglePipWrist={studio.togglePipWrist}
-                    onSubmitCommand={studio.submitCommand}
-                    onResetScene={studio.resetScene}
-                    onPerturb={studio.triggerPerturb}
-                    onResetMemory={studio.resetMemory}
-                  />
+              <>
+                <BrainXRayLive
+                  state={studio.studioState}
+                  isLiveMode={studio.mode === "live"}
+                />
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+                  <div className="min-w-0 lg:col-span-7">
+                    <MissionStage
+                      state={studio.studioState}
+                      isLiveMode={studio.mode === "live"}
+                      isLocked={studio.isLocked}
+                      onSwitchCamera={studio.switchCamera}
+                      onTogglePipWrist={studio.togglePipWrist}
+                      onSubmitCommand={studio.submitCommand}
+                      onResetScene={studio.resetScene}
+                      onPerturb={studio.triggerPerturb}
+                      onResetMemory={studio.resetMemory}
+                    />
+                  </div>
+                  <div className="min-w-0 lg:col-span-5">
+                    <TelemetryDock
+                      state={studio.studioState}
+                      onOpenMemory={() => studio.setActiveView("memory")}
+                    />
+                  </div>
                 </div>
-                <div className="min-w-0 lg:col-span-5">
-                  <TelemetryDock
-                    state={studio.studioState}
-                    onOpenMemory={() => studio.setActiveView("memory")}
-                  />
-                </div>
-              </div>
+              </>
             )}
           </div>
         ) : studio.activeView === "memory" ? (

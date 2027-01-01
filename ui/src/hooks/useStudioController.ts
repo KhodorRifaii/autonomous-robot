@@ -85,7 +85,9 @@ export function useStudioController() {
   const [missionSubMode, setMissionSubModeState] = useState<MissionSubMode>(
     () => readInitialSubMode() ?? "replays",
   );
+  const [hasExplicitStage] = useState<boolean>(() => readInitialSubMode() !== null);
   const userPickedSubModeRef = useRef<boolean>(readInitialSubMode() !== null);
+  const lastQueriedMemoryRef = useRef<string | null>(null);
   const [mode, setMode] = useState<ConnectionMode>("connecting");
   const [wsStatus, setWsStatus] = useState<WsStatus>("disconnected");
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -305,6 +307,10 @@ export function useStudioController() {
         if (unmountedRef.current) return;
         setHealth(healthData);
         modeRef.current = "live";
+        lastQueriedMemoryRef.current = "";
+        if (!userPickedSubModeRef.current) {
+          setMissionSubModeState("interactive");
+        }
         setMode("live");
         setBusy(healthData.busy);
 
@@ -330,9 +336,6 @@ export function useStudioController() {
         }
         if (ablRes.status === "fulfilled") {
           setAblation(ablRes.value);
-        }
-        if (!userPickedSubModeRef.current) {
-          setMissionSubModeState("interactive");
         }
         setStatusMessage(`Connected to FastAPI backend v${healthData.version}.`);
         connectWebSocket();
@@ -504,20 +507,19 @@ export function useStudioController() {
   );
 
   const togglePipWrist = useCallback(
-    async (enabled: boolean) => {
+    (enabled: boolean) => {
       if (studioState.pip_wrist === enabled) return;
-      if (mode === "live" && !isLocked) {
-        await resetScene({ pip_wrist: enabled });
-      } else {
-        setStudioState((prev) => ({
-          ...prev,
-          pip_wrist: enabled,
-          wrist_frame_b64: enabled ? prev.wrist_frame_b64 : null,
-        }));
-        setStatusMessage(enabled ? "Wrist-cam PiP overlay enabled." : "Wrist-cam PiP overlay hidden.");
-      }
+      // Non-destructive local toggle: keeps completed simulation state and cached wrist frame intact;
+      // submitCommand syncs pip_wrist to FastAPI on the next episode command.
+      setStudioState((prev) => ({
+        ...prev,
+        pip_wrist: enabled,
+      }));
+      setStatusMessage(
+        enabled ? "Wrist-cam PiP overlay enabled." : "Wrist-cam PiP overlay hidden.",
+      );
     },
-    [isLocked, mode, resetScene, studioState.pip_wrist],
+    [studioState.pip_wrist],
   );
 
   const submitCommand = useCallback(
@@ -768,10 +770,12 @@ export function useStudioController() {
     [filterDemoMemory, mode],
   );
 
-  // Debounced live memory search
+  // Debounced live memory search (skip redundant initial "" query right after probeBackend)
   useEffect(() => {
     if (mode !== "live") return;
+    if (lastQueriedMemoryRef.current === memoryQuery) return;
     const handle = window.setTimeout(() => {
+      lastQueriedMemoryRef.current = memoryQuery;
       void refreshMemory(memoryQuery);
     }, 220);
     return () => window.clearTimeout(handle);
@@ -825,6 +829,7 @@ export function useStudioController() {
     setActiveView,
     missionSubMode,
     setMissionSubMode,
+    hasExplicitStage,
     mode,
     wsStatus,
     health,

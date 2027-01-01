@@ -115,7 +115,7 @@ export function TopBar({
 
           {/* Brain Mode Selector */}
           <div
-            className="flex min-w-0 items-center gap-1 rounded border border-[#5A6D8A] bg-[#111620] px-2 py-0 focus-within:ring-2 focus-within:ring-[#22D3EE]"
+            className="flex min-w-0 items-center gap-1 rounded border border-[#5A6D8A] bg-[#111620] px-2 py-0 focus-within:border-[#22D3EE] focus-within:ring-2 focus-within:ring-[#22D3EE]"
             title={brainTooltip}
           >
             <Brain
@@ -134,7 +134,7 @@ export function TopBar({
               disabled={mode === "live" && isLocked}
               aria-label={`Brain mode selector. ${brainTooltip}`}
               onChange={(e) => onSwitchProvider(e.target.value as ProviderName)}
-              className="font-mono-tech min-h-[44px] max-w-[165px] cursor-pointer rounded bg-[#111620] pe-1 text-[11px] font-medium text-[#E6ECF5] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60 sm:min-h-[32px]"
+              className="font-mono-tech min-h-[44px] max-w-[165px] cursor-pointer rounded bg-[#111620] pe-1 text-[11px] font-medium text-[#E6ECF5] outline-none focus:outline-none focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-60 sm:min-h-[32px]"
             >
               {ALL_PROVIDERS.map((p) => {
                 const isAvailable = mode === "live" ? availableProviders[p] : p === "mock";

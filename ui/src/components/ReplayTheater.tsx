@@ -63,6 +63,34 @@ const OPTIONAL_VLM_ENTRY: ReplayCatalogEntry = {
 
 const SAFE_VIDEO_FILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.mp4$/;
 
+// Module-level cached probe so tab/view switches never re-fetch a 404
+let cachedVlmProbePromise: Promise<ReplayBundle | null> | null = null;
+
+function probeOptionalVlmOnce(): Promise<ReplayBundle | null> {
+  if (cachedVlmProbePromise) return cachedVlmProbePromise;
+  cachedVlmProbePromise = (async () => {
+    try {
+      const res = await fetch(OPTIONAL_VLM_ENTRY.jsonUrl);
+      if (!res.ok) return null;
+      const ct = res.headers.get("content-type") ?? "";
+      if (!ct.includes("application/json")) return null;
+      const parsed = (await res.json()) as ReplayBundle;
+      if (
+        parsed &&
+        Array.isArray(parsed.timeline) &&
+        typeof parsed.video_file === "string" &&
+        SAFE_VIDEO_FILE_RE.test(parsed.video_file)
+      ) {
+        return parsed;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  })();
+  return cachedVlmProbePromise;
+}
+
 function resolveVideoSrc(bundle: ReplayBundle | null, fallbackUrl: string): string {
   if (bundle?.video_file && SAFE_VIDEO_FILE_RE.test(bundle.video_file)) {
     return `./replays/${bundle.video_file}`;
@@ -125,7 +153,10 @@ export function buildReplaySnapshot(
 function readInitialReplayId(): string {
   try {
     const param = new URLSearchParams(window.location.search).get("replay");
-    if (param && FLAGSHIP_REPLAYS.some((r) => r.id === param)) {
+    if (
+      param &&
+      (param === OPTIONAL_VLM_ENTRY.id || FLAGSHIP_REPLAYS.some((r) => r.id === param))
+    ) {
       return param;
     }
   } catch {
@@ -171,47 +202,32 @@ export function ReplayTheater({ onSyncChange }: ReplayTheaterProps) {
   const activeBundle = bundleCache[currentEntry.id] ?? null;
   const videoSrc = resolveVideoSrc(activeBundle, currentEntry.fallbackVideoUrl);
 
-  // Quietly probe optional live VLM replay bundle without breaking if absent
+  // Quietly probe optional live VLM replay bundle once per page load
   useEffect(() => {
-    const ac = new AbortController();
     let cancelled = false;
 
-    async function probeOptionalVlm() {
-      try {
-        const res = await fetch(OPTIONAL_VLM_ENTRY.jsonUrl, { signal: ac.signal });
-        if (!res.ok) return;
-        const ct = res.headers.get("content-type") ?? "";
-        if (!ct.includes("application/json")) return;
-        const parsed = (await res.json()) as ReplayBundle;
-        if (
-          !cancelled &&
-          parsed &&
-          Array.isArray(parsed.timeline) &&
-          typeof parsed.video_file === "string" &&
-          SAFE_VIDEO_FILE_RE.test(parsed.video_file)
-        ) {
-          setBundleCache((prev) => ({ ...prev, [OPTIONAL_VLM_ENTRY.id]: parsed }));
-          setCatalog((prev) =>
-            prev.some((entry) => entry.id === OPTIONAL_VLM_ENTRY.id)
-              ? prev
-              : [
-                  ...prev,
-                  {
-                    ...OPTIONAL_VLM_ENTRY,
-                    title: parsed.title || OPTIONAL_VLM_ENTRY.title,
-                  },
-                ],
-          );
-        }
-      } catch {
-        // Optional replay absent; fail silently
+    void probeOptionalVlmOnce().then((parsed) => {
+      if (cancelled) return;
+      if (parsed) {
+        setBundleCache((prev) => ({ ...prev, [OPTIONAL_VLM_ENTRY.id]: parsed }));
+        setCatalog((prev) =>
+          prev.some((entry) => entry.id === OPTIONAL_VLM_ENTRY.id)
+            ? prev
+            : [
+                ...prev,
+                {
+                  ...OPTIONAL_VLM_ENTRY,
+                  title: parsed.title || OPTIONAL_VLM_ENTRY.title,
+                },
+              ],
+        );
+      } else {
+        setSelectedId((prev) => (prev === OPTIONAL_VLM_ENTRY.id ? "reflect_split" : prev));
       }
-    }
+    });
 
-    void probeOptionalVlm();
     return () => {
       cancelled = true;
-      ac.abort();
     };
   }, []);
 
@@ -232,6 +248,7 @@ export function ReplayTheater({ onSyncChange }: ReplayTheaterProps) {
       };
     }
 
+    onSyncChange(null);
     setLoading(true);
     setBundleError(null);
     setVideoError(false);
@@ -339,7 +356,7 @@ export function ReplayTheater({ onSyncChange }: ReplayTheaterProps) {
     <div className="flex min-w-0 flex-col gap-3">
       {/* 1-Click Flagship Showcase Selector Cards */}
       <div
-        role="tablist"
+        role="group"
         aria-label="Flagship MuJoCo replay recordings"
         className={`grid min-w-0 grid-cols-1 gap-2 ${
           catalog.length >= 4 ? "sm:grid-cols-2 xl:grid-cols-4" : "sm:grid-cols-3"
@@ -351,8 +368,7 @@ export function ReplayTheater({ onSyncChange }: ReplayTheaterProps) {
             <button
               key={item.id}
               type="button"
-              role="tab"
-              aria-selected={isSelected}
+              aria-pressed={isSelected}
               onClick={() => handleSelectReplay(item.id)}
               className={`flex min-h-[56px] min-w-0 flex-col items-start justify-between gap-1 rounded-md border p-2.5 text-start transition-colors ${
                 isSelected
