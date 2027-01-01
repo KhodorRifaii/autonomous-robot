@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import importlib.util
 import io
 import json
 import logging
@@ -82,7 +83,16 @@ from robot_mem.memory.recovery import (
 from robot_mem.memory.retriever import extract_spatial_relations
 from robot_mem.memory.schema import EpisodeMemoryRecord, FailureDiagnosis, RetrievedPatch
 from robot_mem.planner.providers import (
+    GeminiProvider,
+    GroqProvider,
+    MlxVlmProvider,
     MockPlannerProvider,
+    PlannerProvider,
+    ProviderAuthError,
+    ProviderConfigError,
+    ProviderError,
+    ProviderUnavailableError,
+    _scrub_secrets,
     parse_multi_step_mission,
     parse_nl_goal,
 )
@@ -102,12 +112,18 @@ STUDIO_VERSION = "0.4.0"
 STUDIO_CAMERA_WIDTH = 640
 STUDIO_CAMERA_HEIGHT = 480
 STUDIO_JPEG_QUALITY = 85
+STUDIO_WRIST_WIDTH = 160
+STUDIO_WRIST_HEIGHT = 120
+STUDIO_WRIST_JPEG_QUALITY = 75
+WRIST_CAMERA_NAME = "robot0_eye_in_hand"
 STREAM_MIN_FRAME_INTERVAL_S = 0.05
 STREAM_CALLBACK_EVERY = 3
 STREAM_FRAME_QUEUE_MAXSIZE = 32
 STREAM_DRAIN_INTERVAL_S = 0.025
 MAX_FORCE_N = 120.0
 ALLOWED_ARMS: tuple[str, ...] = ("arm0", "arm1", "arm2", "arm3")
+ProviderName = Literal["mock", "gemini", "groq", "mlx_vlm"]
+ALLOWED_PROVIDERS: tuple[ProviderName, ...] = ("mock", "gemini", "groq", "mlx_vlm")
 ALL_SCENARIOS: tuple[ScenarioName, ...] = (
     "clean",
     "blocking_obstacle",
@@ -138,6 +154,81 @@ PerturbKind = Literal["nudge", "slip", "reset_friction"]
 # ---------------------------------------------------------------------------
 
 
+def _is_mlx_vlm_installed() -> bool:
+    try:
+        return importlib.util.find_spec("mlx_vlm") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _detect_available_providers() -> dict[str, bool]:
+    """Report which planner backends are configured without exposing any key values."""
+    return {
+        "mock": True,
+        "gemini": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
+        "groq": bool(os.environ.get("GROQ_API_KEY", "").strip()),
+        "mlx_vlm": _is_mlx_vlm_installed(),
+    }
+
+
+def _redact_secrets(text: str, *, max_len: int = 300) -> str:
+    """Scrub env API keys and credential patterns BEFORE slicing to ``max_len``."""
+    active_secrets = tuple(
+        val
+        for val in (
+            os.environ.get("GEMINI_API_KEY", "").strip(),
+            os.environ.get("GROQ_API_KEY", "").strip(),
+        )
+        if val
+    )
+    cleaned = _scrub_secrets(str(text), secrets=active_secrets)
+    if len(cleaned) > max_len:
+        return cleaned[:max_len]
+    return cleaned
+
+
+def _validate_provider_available(provider_name: ProviderName) -> None:
+    available = _detect_available_providers()
+    if available.get(provider_name, False):
+        return
+    if provider_name == "gemini":
+        detail = (
+            "Provider 'gemini' is not configured. Export GEMINI_API_KEY in your local terminal "
+            "and restart Studio."
+        )
+    elif provider_name == "groq":
+        detail = (
+            "Provider 'groq' is not configured. Export GROQ_API_KEY in your local terminal "
+            "and restart Studio."
+        )
+    elif provider_name == "mlx_vlm":
+        detail = (
+            "Provider 'mlx_vlm' is not available. Install optional package 'mlx-vlm' on Apple "
+            "Silicon and restart Studio."
+        )
+    else:
+        detail = f"Provider {provider_name!r} is not available."
+    raise HTTPException(status_code=400, detail=detail)
+
+
+def _build_planner_provider(provider_name: ProviderName) -> PlannerProvider:
+    if provider_name == "mock":
+        return MockPlannerProvider(naive_baseline=True)
+    try:
+        if provider_name == "gemini":
+            return GeminiProvider()
+        if provider_name == "groq":
+            return GroqProvider()
+        if provider_name == "mlx_vlm":
+            return MlxVlmProvider()
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Provider '{provider_name}' configuration error: {_redact_secrets(str(exc))}",
+        ) from exc
+    raise HTTPException(status_code=400, detail=f"Unsupported provider {provider_name!r}.")
+
+
 class ResetRequest(BaseModel):
     model_config = _STRICT_CONFIG
 
@@ -147,6 +238,8 @@ class ResetRequest(BaseModel):
     camera: str | None = None
     target_object: str | None = None
     destination: str | None = None
+    provider: ProviderName | None = None
+    pip_wrist: bool | None = None
 
 
 class CommandRequest(BaseModel):
@@ -162,6 +255,22 @@ class CommandRequest(BaseModel):
     destination: str | None = None
     max_steps: int = Field(default=8, ge=1, le=20)
     reset_first: bool = False
+    provider: ProviderName | None = None
+    pip_wrist: bool | None = None
+
+
+class HealthResponse(BaseModel):
+    model_config = _STRICT_CONFIG
+
+    ok: bool
+    version: str
+    scenarios: list[ScenarioName]
+    arms: list[ArmName]
+    cameras: list[str]
+    busy: bool
+    ui_built: bool
+    provider: ProviderName = "mock"
+    available_providers: dict[str, bool] = Field(default_factory=_detect_available_providers)
 
 
 class PerturbRequest(BaseModel):
@@ -238,6 +347,10 @@ class StateResponse(BaseModel):
     last_diagnosis: dict[str, Any] | None = None
     retrieved_patches: list[dict[str, Any]]
     frame_b64: str
+    provider: ProviderName = "mock"
+    available_providers: dict[str, bool] = Field(default_factory=_detect_available_providers)
+    pip_wrist: bool = True
+    wrist_frame_b64: str | None = None
 
 
 class EpisodeTraceResponse(BaseModel):
@@ -571,6 +684,21 @@ def _encode_rgb_to_jpeg_bytes(rgb: np.ndarray, *, quality: int = STUDIO_JPEG_QUA
     return buf.getvalue()
 
 
+def _encode_wrist_jpeg_bytes(
+    rgb: np.ndarray,
+    *,
+    width: int = STUDIO_WRIST_WIDTH,
+    height: int = STUDIO_WRIST_HEIGHT,
+    quality: int = STUDIO_WRIST_JPEG_QUALITY,
+) -> bytes:
+    img = Image.fromarray(np.ascontiguousarray(rgb, dtype=np.uint8), mode="RGB")
+    if img.size != (width, height):
+        img = img.resize((width, height), Image.Resampling.BILINEAR)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality)
+    return buf.getvalue()
+
+
 def _read_safe_artifact(ablation_dir: Path, filename: str) -> tuple[bytes, str]:
     """Validate and read a single regular unlinked artifact strictly inside ``ablation_dir``."""
     if not isinstance(filename, str) or not _SAFE_ARTIFACT_RE.fullmatch(filename):
@@ -716,11 +844,26 @@ def _proc_set_frame_queue(frame_queue: Any) -> None:
     _PROC_FRAME_QUEUE = frame_queue
 
 
-def _proc_push_live_frame(camera: str, step_index: int, jpeg_bytes: bytes) -> None:
+def _proc_render_optional_wrist(
+    adapter: SimAdapter,
+    camera: str,
+    pip_wrist: bool,
+) -> bytes | None:
+    if not pip_wrist or camera == WRIST_CAMERA_NAME:
+        return None
+    return _encode_wrist_jpeg_bytes(adapter.render_rgb(camera=WRIST_CAMERA_NAME))
+
+
+def _proc_push_live_frame(
+    camera: str,
+    step_index: int,
+    jpeg_bytes: bytes,
+    wrist_jpeg_bytes: bytes | None = None,
+) -> None:
     q = _PROC_FRAME_QUEUE
     if q is None:
         return
-    item = ("frame", camera, int(step_index), jpeg_bytes)
+    item = ("frame", camera, int(step_index), jpeg_bytes, wrist_jpeg_bytes)
     try:
         q.put_nowait(item)
     except queue.Full:
@@ -740,11 +883,13 @@ def _proc_reset(
     target_object: str,
     destination: str,
     camera: str,
-) -> tuple[dict[str, Any], bytes]:
+    pip_wrist: bool = True,
+) -> tuple[dict[str, Any], bytes, bytes | None]:
     adapter = _proc_ensure_adapter(scenario)
     st = adapter.reset(seed=seed, target_object=target_object, destination=destination)
     jpeg = _encode_rgb_to_jpeg_bytes(adapter.render_rgb(camera=camera))
-    return st.model_dump(), jpeg
+    wrist_jpeg = _proc_render_optional_wrist(adapter, camera, pip_wrist)
+    return st.model_dump(), jpeg, wrist_jpeg
 
 
 def _proc_set_goal(
@@ -752,7 +897,8 @@ def _proc_set_goal(
     destination: str,
     instruction: str | None,
     camera: str,
-) -> tuple[dict[str, Any], bytes]:
+    pip_wrist: bool = True,
+) -> tuple[dict[str, Any], bytes, bytes | None]:
     assert _PROC_ADAPTER is not None
     st = _PROC_ADAPTER.set_goal(
         target_object=target_object,
@@ -760,14 +906,19 @@ def _proc_set_goal(
         instruction=instruction,
     )
     jpeg = _encode_rgb_to_jpeg_bytes(_PROC_ADAPTER.render_rgb(camera=camera))
-    return st.model_dump(), jpeg
+    wrist_jpeg = _proc_render_optional_wrist(_PROC_ADAPTER, camera, pip_wrist)
+    return st.model_dump(), jpeg, wrist_jpeg
 
 
-def _proc_get_state(camera: str) -> tuple[dict[str, Any], bytes]:
+def _proc_get_state(
+    camera: str,
+    pip_wrist: bool = True,
+) -> tuple[dict[str, Any], bytes, bytes | None]:
     assert _PROC_ADAPTER is not None
     st = _PROC_ADAPTER.get_scene_state()
     jpeg = _encode_rgb_to_jpeg_bytes(_PROC_ADAPTER.render_rgb(camera=camera))
-    return st.model_dump(), jpeg
+    wrist_jpeg = _proc_render_optional_wrist(_PROC_ADAPTER, camera, pip_wrist)
+    return st.model_dump(), jpeg, wrist_jpeg
 
 
 def _proc_render_jpeg(camera: str) -> bytes:
@@ -775,11 +926,17 @@ def _proc_render_jpeg(camera: str) -> bytes:
     return _encode_rgb_to_jpeg_bytes(_PROC_ADAPTER.render_rgb(camera=camera))
 
 
+def _proc_render_rgb(camera: str) -> np.ndarray:
+    assert _PROC_ADAPTER is not None
+    return _PROC_ADAPTER.render_rgb(camera=camera)
+
+
 def _proc_execute_skill(
     skill_call_dict: dict[str, Any],
     camera: str,
     step_index: int = 0,
-) -> tuple[dict[str, Any], bytes]:
+    pip_wrist: bool = True,
+) -> tuple[dict[str, Any], bytes, bytes | None]:
     assert _PROC_ADAPTER is not None
     last_emit = 0.0
 
@@ -794,7 +951,8 @@ def _proc_execute_skill(
         try:
             rgb = _PROC_ADAPTER.render_rgb(camera=camera)
             jpeg_bytes = _encode_rgb_to_jpeg_bytes(rgb)
-            _proc_push_live_frame(camera, step_index, jpeg_bytes)
+            wrist_bytes = _proc_render_optional_wrist(_PROC_ADAPTER, camera, pip_wrist)
+            _proc_push_live_frame(camera, step_index, jpeg_bytes, wrist_bytes)
         except Exception:
             pass
 
@@ -805,18 +963,21 @@ def _proc_execute_skill(
         if _PROC_ADAPTER is not None:
             _PROC_ADAPTER.set_step_callback(None)
     jpeg = _encode_rgb_to_jpeg_bytes(_PROC_ADAPTER.render_rgb(camera=camera))
-    return res.model_dump(), jpeg
+    wrist_jpeg = _proc_render_optional_wrist(_PROC_ADAPTER, camera, pip_wrist)
+    return res.model_dump(), jpeg, wrist_jpeg
 
 
 def _proc_perturb(
     kind: PerturbKind,
     camera: str,
-) -> tuple[dict[str, Any], dict[str, Any], bytes]:
+    pip_wrist: bool = True,
+) -> tuple[dict[str, Any], dict[str, Any], bytes, bytes | None]:
     assert _PROC_ADAPTER is not None
     outcome = _PROC_ADAPTER.inject_live_perturbation(kind)
     st = _PROC_ADAPTER.get_scene_state()
     jpeg = _encode_rgb_to_jpeg_bytes(_PROC_ADAPTER.render_rgb(camera=camera))
-    return outcome, st.model_dump(), jpeg
+    wrist_jpeg = _proc_render_optional_wrist(_PROC_ADAPTER, camera, pip_wrist)
+    return outcome, st.model_dump(), jpeg, wrist_jpeg
 
 
 def _proc_close() -> None:
@@ -855,6 +1016,7 @@ _WORKER_OPS: dict[str, Callable[..., Any]] = {
     "set_goal": _proc_set_goal,
     "get_state": _proc_get_state,
     "render_jpeg": _proc_render_jpeg,
+    "render_rgb": _proc_render_rgb,
     "execute_skill": _proc_execute_skill,
     "perturb": _proc_perturb,
     "close": _proc_close,
@@ -1029,6 +1191,8 @@ class _StudioRuntime:
         self.scenario: ScenarioName = default_scenario
         self.arm: ArmName = "arm2"
         self.camera: str = "agentview"
+        self.provider: ProviderName = "mock"
+        self.pip_wrist: bool = True
         self.seed: int = 0
         self.trial: int = 0
         self.target_object: str = "red_cube"
@@ -1056,6 +1220,7 @@ class _StudioRuntime:
         self._cached_jpeg: bytes = b""
         self._cached_jpeg_camera: str = self.camera
         self.latest_frame_b64: str = ""
+        self.latest_wrist_frame_b64: str | None = None
         self._owns_temp_dir: Path | None = None
 
     @property
@@ -1098,9 +1263,13 @@ class _StudioRuntime:
                 item = q.get_nowait()
             except queue.Empty:
                 break
-            if not isinstance(item, tuple) or len(item) != 4 or item[0] != "frame":
+            if not isinstance(item, tuple) or len(item) not in (4, 5) or item[0] != "frame":
                 continue
-            _, cam, step_idx, jpeg_bytes = item
+            if len(item) == 5:
+                _, cam, step_idx, jpeg_bytes, wrist_bytes = item
+            else:
+                _, cam, step_idx, jpeg_bytes = item
+                wrist_bytes = None
             if not isinstance(jpeg_bytes, (bytes, bytearray)) or not jpeg_bytes:
                 continue
             raw_bytes = bytes(jpeg_bytes)
@@ -1108,15 +1277,28 @@ class _StudioRuntime:
             self._cached_jpeg_camera = str(cam)
             frame_b64 = base64.b64encode(raw_bytes).decode("ascii")
             self.latest_frame_b64 = frame_b64
+            wrist_frame_b64: str | None = None
+            if (
+                self.pip_wrist
+                and str(cam) != WRIST_CAMERA_NAME
+                and isinstance(wrist_bytes, (bytes, bytearray))
+                and wrist_bytes
+            ):
+                wrist_frame_b64 = base64.b64encode(bytes(wrist_bytes)).decode("ascii")
+            self.latest_wrist_frame_b64 = wrist_frame_b64
             if self._cached_state is not None:
                 self._cached_state = self._cached_state.model_copy(
-                    update={"frame_b64": frame_b64}
+                    update={
+                        "frame_b64": frame_b64,
+                        "wrist_frame_b64": wrist_frame_b64,
+                    }
                 )
             await self.broadcast(
                 "frame",
                 {
                     "camera": str(cam),
                     "frame_b64": frame_b64,
+                    "wrist_frame_b64": wrist_frame_b64,
                     "step_index": int(step_idx),
                 },
             )
@@ -1128,7 +1310,7 @@ class _StudioRuntime:
         call_dict: dict[str, Any],
         *,
         step_index: int,
-    ) -> tuple[dict[str, Any], bytes]:
+    ) -> tuple[dict[str, Any], bytes, bytes | None]:
         self._clear_frame_queue()
 
         async def _pump_frames() -> None:
@@ -1138,7 +1320,9 @@ class _StudioRuntime:
 
         pump_task = asyncio.create_task(_pump_frames())
         try:
-            return await self._run_sim("execute_skill", call_dict, self.camera, step_index)
+            return await self._run_sim(
+                "execute_skill", call_dict, self.camera, step_index, self.pip_wrist
+            )
         finally:
             pump_task.cancel()
             try:
@@ -1158,11 +1342,20 @@ class _StudioRuntime:
         jpeg_bytes: bytes,
         *,
         running: bool,
+        wrist_jpeg_bytes: bytes | None = None,
     ) -> StateResponse:
         self._cached_jpeg = jpeg_bytes
         self._cached_jpeg_camera = self.camera
         frame_b64 = base64.b64encode(jpeg_bytes).decode("ascii")
         self.latest_frame_b64 = frame_b64
+        wrist_frame_b64: str | None = None
+        if (
+            self.pip_wrist
+            and self.camera != WRIST_CAMERA_NAME
+            and wrist_jpeg_bytes
+        ):
+            wrist_frame_b64 = base64.b64encode(wrist_jpeg_bytes).decode("ascii")
+        self.latest_wrist_frame_b64 = wrist_frame_b64
         sg = build_scene_graph(scene_state)
         safety = SafetyTelemetry(
             ee_force_norm=float(scene_state.robot.ee_force_norm),
@@ -1189,6 +1382,10 @@ class _StudioRuntime:
             last_diagnosis=self.last_diagnosis,
             retrieved_patches=list(self.retrieved_patches),
             frame_b64=frame_b64,
+            provider=self.provider,
+            available_providers=_detect_available_providers(),
+            pip_wrist=self.pip_wrist,
+            wrist_frame_b64=wrist_frame_b64,
         )
         self._cached_state = snap
         return snap
@@ -1209,15 +1406,21 @@ class _StudioRuntime:
                 self._residual_policy = ResidualPolicyAdapter.load(self._policy_path, device="cpu")
 
         await self._run_db(_init_db)
-        st_dict, jpeg = await self._run_sim(
+        st_dict, jpeg, wrist_jpeg = await self._run_sim(
             "reset",
             self.scenario,
             self.seed,
             self.target_object,
             self.destination,
             self.camera,
+            self.pip_wrist,
         )
-        self._make_snapshot(SceneState.model_validate(st_dict), jpeg, running=False)
+        self._make_snapshot(
+            SceneState.model_validate(st_dict),
+            jpeg,
+            running=False,
+            wrist_jpeg_bytes=wrist_jpeg,
+        )
 
     async def shutdown(self) -> None:
         try:
@@ -1268,9 +1471,16 @@ class _StudioRuntime:
 
     async def get_state(self) -> StateResponse:
         if self._cached_state is not None:
-            return self._cached_state
-        st_dict, jpeg = await self._run_sim("get_state", self.camera)
-        return self._make_snapshot(SceneState.model_validate(st_dict), jpeg, running=self._busy)
+            return self._cached_state.model_copy(
+                update={"available_providers": _detect_available_providers()}
+            )
+        st_dict, jpeg, wrist_jpeg = await self._run_sim("get_state", self.camera, self.pip_wrist)
+        return self._make_snapshot(
+            SceneState.model_validate(st_dict),
+            jpeg,
+            running=self._busy,
+            wrist_jpeg_bytes=wrist_jpeg,
+        )
 
     async def get_frame_jpeg(self, camera: str) -> tuple[bytes, str]:
         if camera not in ALLOWED_CAMERAS:
@@ -1306,6 +1516,9 @@ class _StudioRuntime:
                 else "bin"
             )
         )
+        next_provider: ProviderName = req.provider if req.provider is not None else self.provider
+        _validate_provider_available(next_provider)
+        next_pip_wrist = bool(req.pip_wrist) if req.pip_wrist is not None else self.pip_wrist
         _validate_scenario_goal(next_scenario, next_target, next_dest)
 
         async with self._op_lock:
@@ -1316,6 +1529,8 @@ class _StudioRuntime:
                     self.seed = int(req.seed)
                 if req.arm is not None:
                     self.arm = req.arm
+                self.provider = next_provider
+                self.pip_wrist = next_pip_wrist
                 self.camera = next_camera
                 self.target_object = next_target
                 self.destination = next_dest
@@ -1323,16 +1538,20 @@ class _StudioRuntime:
                 self.last_diagnosis = None
                 self.retrieved_patches = []
 
-                st_dict, jpeg = await self._run_sim(
+                st_dict, jpeg, wrist_jpeg = await self._run_sim(
                     "reset",
                     self.scenario,
                     self.seed,
                     self.target_object,
                     self.destination,
                     self.camera,
+                    self.pip_wrist,
                 )
                 snap = self._make_snapshot(
-                    SceneState.model_validate(st_dict), jpeg, running=False
+                    SceneState.model_validate(st_dict),
+                    jpeg,
+                    running=False,
+                    wrist_jpeg_bytes=wrist_jpeg,
                 )
             finally:
                 self._busy = False
@@ -1345,9 +1564,14 @@ class _StudioRuntime:
         async with self._op_lock:
             self._busy = True
             try:
-                outcome, st_dict, jpeg = await self._run_sim("perturb", req.kind, self.camera)
+                outcome, st_dict, jpeg, wrist_jpeg = await self._run_sim(
+                    "perturb", req.kind, self.camera, self.pip_wrist
+                )
                 snap = self._make_snapshot(
-                    SceneState.model_validate(st_dict), jpeg, running=False
+                    SceneState.model_validate(st_dict),
+                    jpeg,
+                    running=False,
+                    wrist_jpeg_bytes=wrist_jpeg,
                 )
             finally:
                 self._busy = False
@@ -1408,9 +1632,14 @@ class _StudioRuntime:
 
                 cleared = await self._run_db(_do_clear)
                 self.retrieved_patches = []
-                st_dict, jpeg = await self._run_sim("get_state", self.camera)
+                st_dict, jpeg, wrist_jpeg = await self._run_sim(
+                    "get_state", self.camera, self.pip_wrist
+                )
                 snap = self._make_snapshot(
-                    SceneState.model_validate(st_dict), jpeg, running=False
+                    SceneState.model_validate(st_dict),
+                    jpeg,
+                    running=False,
+                    wrist_jpeg_bytes=wrist_jpeg,
                 )
             finally:
                 self._busy = False
@@ -1420,6 +1649,12 @@ class _StudioRuntime:
 
     async def run_command(self, req: CommandRequest) -> EpisodeTraceResponse:
         self._check_not_busy()
+        target_provider: ProviderName = (
+            req.provider if req.provider is not None else self.provider
+        )
+        _validate_provider_available(target_provider)
+        next_pip_wrist = bool(req.pip_wrist) if req.pip_wrist is not None else self.pip_wrist
+
         mission_stages = parse_multi_step_mission(req.instruction)
         is_multi_step = mission_stages is not None
         if is_multi_step:
@@ -1465,11 +1700,16 @@ class _StudioRuntime:
                     else "red_cube"
                 )
             )
-            chosen_dest = (
-                req.destination
-                or nl_dest
-                or (self.destination if target_scenario == "multi_object_clutter" else "bin")
+            fallback_dest = (
+                self.destination if target_scenario == "multi_object_clutter" else "bin"
             )
+            chosen_dest = req.destination or nl_dest or fallback_dest
+            if (
+                req.destination is None
+                and nl_dest is None
+                and chosen_dest == chosen_target
+            ):
+                chosen_dest = "bin"
             _validate_scenario_goal(
                 target_scenario,
                 chosen_target,
@@ -1496,16 +1736,30 @@ class _StudioRuntime:
                         frac = (pos / (count - 1)) * 2.0 - 1.0  # -1.0 .. +1.0
                         stage_slot_offsets[stage_i] = round(0.032 * frac, 4)
 
+        provider = _build_planner_provider(target_provider)
         target_arm: ArmName = req.arm or self.arm
         use_memory = target_arm in ("arm2", "arm3")
         use_reflect = target_arm in ("arm1", "arm2", "arm3")
         use_residual = target_arm == "arm3" and self._residual_policy is not None
+
+        prev_scenario = self.scenario
+        prev_arm = self.arm
+        prev_provider = self.provider
+        prev_pip_wrist = self.pip_wrist
+        prev_target = self.target_object
+        prev_dest = self.destination
+        prev_trial = self.trial
+        prev_steps = list(self.steps)
+        prev_last_diagnosis = self.last_diagnosis
+        prev_retrieved_patches = list(self.retrieved_patches)
 
         async with self._op_lock:
             self._busy = True
             try:
                 self.scenario = target_scenario
                 self.arm = target_arm
+                self.provider = target_provider
+                self.pip_wrist = next_pip_wrist
                 first_target, first_dest = stages[0]
                 self.target_object = first_target
                 self.destination = first_dest
@@ -1514,7 +1768,6 @@ class _StudioRuntime:
                 self.last_diagnosis = None
                 self.retrieved_patches = []
 
-                provider = MockPlannerProvider(naive_baseline=True)
                 planner = System2Planner(provider=provider)
                 diagnostician = FailureDiagnostician() if use_reflect else None
 
@@ -1530,33 +1783,38 @@ class _StudioRuntime:
 
                 if should_reset:
                     reset_dest = first_dest if first_dest in ("bin", "sort_zone") else "bin"
-                    st_dict, init_jpeg = await self._run_sim(
+                    st_dict, init_jpeg, init_wrist_jpeg = await self._run_sim(
                         "reset",
                         self.scenario,
                         self.seed,
                         first_target,
                         reset_dest,
                         self.camera,
+                        self.pip_wrist,
                     )
                     if reset_dest != first_dest:
                         stage0_inst = None if is_multi_step else req.instruction
-                        st_dict, init_jpeg = await self._run_sim(
+                        st_dict, init_jpeg, init_wrist_jpeg = await self._run_sim(
                             "set_goal",
                             first_target,
                             first_dest,
                             stage0_inst,
                             self.camera,
+                            self.pip_wrist,
                         )
                 else:
                     stage0_inst = None if is_multi_step else req.instruction
-                    st_dict, init_jpeg = await self._run_sim(
+                    st_dict, init_jpeg, init_wrist_jpeg = await self._run_sim(
                         "set_goal",
                         first_target,
                         first_dest,
                         stage0_inst,
                         self.camera,
+                        self.pip_wrist,
                     )
                 state = SceneState.model_validate(st_dict)
+                current_jpeg = init_jpeg
+                current_wrist_jpeg = init_wrist_jpeg
 
                 for stage_i, (stage_target, stage_dest) in enumerate(stages):
                     self.target_object = stage_target
@@ -1564,14 +1822,17 @@ class _StudioRuntime:
                     slot_offset_x = stage_slot_offsets[stage_i]
 
                     if stage_i > 0:
-                        st_dict, init_jpeg = await self._run_sim(
+                        st_dict, init_jpeg, init_wrist_jpeg = await self._run_sim(
                             "set_goal",
                             stage_target,
                             stage_dest,
                             None,
                             self.camera,
+                            self.pip_wrist,
                         )
                         state = SceneState.model_validate(st_dict)
+                        current_jpeg = init_jpeg
+                        current_wrist_jpeg = init_wrist_jpeg
 
                     proactive_patches: list[RetrievedPatch] = []
                     updated_at_map: dict[str, str] = {}
@@ -1612,7 +1873,12 @@ class _StudioRuntime:
                         )
                         for p in proactive_patches
                     ]
-                    init_snap = self._make_snapshot(state, init_jpeg, running=True)
+                    init_snap = self._make_snapshot(
+                        state,
+                        init_jpeg,
+                        running=True,
+                        wrist_jpeg_bytes=init_wrist_jpeg,
+                    )
                     await self.broadcast("state", init_snap.model_dump())
 
                     history: list[SkillResult] = []
@@ -1635,15 +1901,49 @@ class _StudioRuntime:
                             stage_success = True
                             break
 
+                        image_rgb: np.ndarray | None = None
+                        if target_provider != "mock":
+                            image_rgb = await self._run_sim("render_rgb", "agentview")
+
                         try:
                             skill_call, raw_meta = await planner.plan_next(
                                 state,
                                 history,
                                 last_error=last_error,
+                                image_rgb=image_rgb,
                                 retrieved_patches=active_patches if active_patches else None,
                             )
+                        except ProviderError as exc:
+                            safe_detail = _redact_secrets(str(exc))
+                            http_status = (
+                                400
+                                if isinstance(exc, (ProviderAuthError, ProviderConfigError))
+                                else 503
+                            )
+                            if global_step_idx == 0:
+                                self.scenario = prev_scenario
+                                self.arm = prev_arm
+                                self.provider = prev_provider
+                                self.pip_wrist = prev_pip_wrist
+                                self.target_object = prev_target
+                                self.destination = prev_dest
+                                self.trial = prev_trial
+                                self.steps = prev_steps
+                                self.last_diagnosis = prev_last_diagnosis
+                                self.retrieved_patches = prev_retrieved_patches
+                            err_snap = self._make_snapshot(
+                                state,
+                                current_jpeg,
+                                running=False,
+                                wrist_jpeg_bytes=current_wrist_jpeg,
+                            )
+                            await self.broadcast("error", {"detail": safe_detail})
+                            await self.broadcast("state", err_snap.model_dump())
+                            raise HTTPException(
+                                status_code=http_status, detail=safe_detail
+                            ) from exc
                         except PlannerError as exc:
-                            episode_error = str(exc)
+                            episode_error = _redact_secrets(str(exc))
                             await self.broadcast("error", {"detail": episode_error})
                             break
 
@@ -1694,9 +1994,13 @@ class _StudioRuntime:
                                 dest_top_z,
                             ]
 
-                        res_dict, step_jpeg = await self._execute_skill_with_streaming(
-                            call_dict, step_index=global_step_idx
+                        res_dict, step_jpeg, step_wrist_jpeg = (
+                            await self._execute_skill_with_streaming(
+                                call_dict, step_index=global_step_idx
+                            )
                         )
+                        current_jpeg = step_jpeg
+                        current_wrist_jpeg = step_wrist_jpeg
                         result = SkillResult.model_validate(res_dict)
                         history.append(result)
                         all_history.append(result)
@@ -1879,7 +2183,10 @@ class _StudioRuntime:
                         )
                         self.steps.append(step_rec)
                         step_snap = self._make_snapshot(
-                            result.state_after, step_jpeg, running=True
+                            result.state_after,
+                            step_jpeg,
+                            running=True,
+                            wrist_jpeg_bytes=step_wrist_jpeg,
                         )
 
                         await self.broadcast("step", step_rec.model_dump())
@@ -1887,6 +2194,7 @@ class _StudioRuntime:
                             "frame",
                             {
                                 "frame_b64": step_snap.frame_b64,
+                                "wrist_frame_b64": step_snap.wrist_frame_b64,
                                 "camera": self.camera,
                                 "step_index": global_step_idx,
                             },
@@ -1926,9 +2234,14 @@ class _StudioRuntime:
                         break
 
                 task_success = bool(overall_success and episode_error is None)
-                final_st_dict, final_jpeg = await self._run_sim("get_state", self.camera)
+                final_st_dict, final_jpeg, final_wrist_jpeg = await self._run_sim(
+                    "get_state", self.camera, self.pip_wrist
+                )
                 final_snap = self._make_snapshot(
-                    SceneState.model_validate(final_st_dict), final_jpeg, running=False
+                    SceneState.model_validate(final_st_dict),
+                    final_jpeg,
+                    running=False,
+                    wrist_jpeg_bytes=final_wrist_jpeg,
                 )
             finally:
                 self._busy = False
@@ -2108,17 +2421,19 @@ def create_studio_app(
         allow_testserver=allow_testserver,
     )
 
-    @app.get("/api/health")
-    async def api_health() -> dict[str, Any]:
-        return {
-            "ok": True,
-            "version": STUDIO_VERSION,
-            "scenarios": list(ALL_SCENARIOS),
-            "arms": list(ALLOWED_ARMS),
-            "cameras": list(ALLOWED_CAMERAS),
-            "busy": runtime.busy,
-            "ui_built": ui_built,
-        }
+    @app.get("/api/health", response_model=HealthResponse)
+    async def api_health() -> HealthResponse:
+        return HealthResponse(
+            ok=True,
+            version=STUDIO_VERSION,
+            scenarios=list(ALL_SCENARIOS),
+            arms=list(ALLOWED_ARMS),
+            cameras=list(ALLOWED_CAMERAS),
+            busy=runtime.busy,
+            ui_built=ui_built,
+            provider=runtime.provider,
+            available_providers=_detect_available_providers(),
+        )
 
     @app.get("/api/state", response_model=StateResponse)
     async def api_state() -> StateResponse:
