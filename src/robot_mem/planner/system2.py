@@ -39,7 +39,7 @@ from robot_mem.memory.retriever import MemoryRetriever, extract_spatial_relation
 from robot_mem.memory.schema import RetrievedPatch
 from robot_mem.memory.store import EpisodicMemoryStore
 from robot_mem.planner.prompts import build_system_prompt, build_user_payload
-from robot_mem.planner.providers import PlannerProvider, ProviderError
+from robot_mem.planner.providers import PlannerProvider, ProviderError, _scrub_secrets
 from robot_mem.planner.scene_graph import build_scene_graph
 from robot_mem.sim.recorder import RolloutRecorder
 
@@ -95,7 +95,15 @@ class PlannerError(RuntimeError):
 
 
 def _sanitize_snippet(text: str, max_len: int = 240) -> str:
-    clean = text.encode("utf-8", "replace").decode("utf-8")
+    active_secrets = tuple(
+        val
+        for val in (
+            os.environ.get("GEMINI_API_KEY", "").strip(),
+            os.environ.get("GROQ_API_KEY", "").strip(),
+        )
+        if val
+    )
+    clean = _scrub_secrets(str(text), secrets=active_secrets)
     if len(clean) > max_len:
         return clean[:max_len] + "...<truncated>"
     return clean
