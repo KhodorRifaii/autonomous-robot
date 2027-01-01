@@ -1,0 +1,133 @@
+{
+  "id": "shove_recovery",
+  "title": "Mid-Reach Shove Recovery",
+  "subtitle": "Cube shoved 7.1 cm mid-reach; robot detects target_shifted, re-localizes, grasps, and places safely",
+  "scenario": "mid_reach_nudge",
+  "arm": "arm2",
+  "provider": "mock",
+  "fps": 24,
+  "duration_s": 6.583,
+  "video_file": "shove_recovery.mp4",
+  "task_success": true,
+  "violations_total": 0,
+  "summary_metrics": {
+    "steps": 3,
+    "shove_detected": true,
+    "nudge_dx_m": 0.055,
+    "nudge_dy_m": -0.045,
+    "final_red_xy": [
+      -0.0013,
+      0.1809
+    ]
+  },
+  "timeline": [
+    {
+      "t_s": 0.0,
+      "step_index": 0,
+      "stage_label": "Reach \u00b7 red_cube",
+      "phase": "PLAN",
+      "skill_call": "plan_next(red_cube -> bin)",
+      "verifier_signal": "ok",
+      "memory_hit": false,
+      "reflect_diagnosis": null,
+      "safety_force_n": 5.1,
+      "violations_total": 0
+    },
+    {
+      "t_s": 0.042,
+      "step_index": 0,
+      "stage_label": "Step 0 \u00b7 Execute",
+      "phase": "EXECUTE",
+      "skill_call": "grasp(red_cube)",
+      "verifier_signal": "ok",
+      "memory_hit": false,
+      "reflect_diagnosis": null,
+      "safety_force_n": 5.1,
+      "violations_total": 0
+    },
+    {
+      "t_s": 0.708,
+      "step_index": 0,
+      "stage_label": "SHOVE DETECTED \u00b7 Mid-Reach Perturbation",
+      "phase": "PERTURB",
+      "skill_call": "perturb(red_cube, dx=+0.055, dy=-0.045)",
+      "verifier_signal": "target_shifted",
+      "memory_hit": false,
+      "reflect_diagnosis": "red_cube displaced 7.1 cm mid-reach",
+      "safety_force_n": 5.29,
+      "violations_total": 0
+    },
+    {
+      "t_s": 1.792,
+      "step_index": 0,
+      "stage_label": "Missed Target \u00b7 Re-Localizing",
+      "phase": "FAIL",
+      "skill_call": "grasp(red_cube)",
+      "verifier_signal": "target_shifted",
+      "memory_hit": false,
+      "reflect_diagnosis": "Target shifted mid-reach; re-planning from live SceneState",
+      "safety_force_n": 4.96,
+      "violations_total": 0
+    },
+    {
+      "t_s": 1.792,
+      "step_index": 0,
+      "stage_label": "REFLECT \u00b7 Re-Localize Displaced Cube",
+      "phase": "REFLECT",
+      "skill_call": "relocalize(red_cube)",
+      "verifier_signal": "target_shifted",
+      "memory_hit": false,
+      "reflect_diagnosis": "Re-localizing red_cube from updated pose before re-grasp",
+      "safety_force_n": 4.96,
+      "violations_total": 0
+    },
+    {
+      "t_s": 1.792,
+      "step_index": 1,
+      "stage_label": "Step 1 \u00b7 Execute",
+      "phase": "EXECUTE",
+      "skill_call": "grasp(red_cube)",
+      "verifier_signal": "ok",
+      "memory_hit": false,
+      "reflect_diagnosis": null,
+      "safety_force_n": 4.96,
+      "violations_total": 0
+    },
+    {
+      "t_s": 3.25,
+      "step_index": 1,
+      "stage_label": "Re-Localized Grasp OK",
+      "phase": "SAFETY_OK",
+      "skill_call": "grasp(red_cube)",
+      "verifier_signal": "ok",
+      "memory_hit": false,
+      "reflect_diagnosis": null,
+      "safety_force_n": 5.21,
+      "violations_total": 0
+    },
+    {
+      "t_s": 3.25,
+      "step_index": 2,
+      "stage_label": "Step 2 \u00b7 Execute",
+      "phase": "EXECUTE",
+      "skill_call": "place(bin)",
+      "verifier_signal": "ok",
+      "memory_hit": false,
+      "reflect_diagnosis": null,
+      "safety_force_n": 5.21,
+      "violations_total": 0
+    },
+    {
+      "t_s": 5.333,
+      "step_index": 2,
+      "stage_label": "Recovered & Placed in Bin",
+      "phase": "VERIFIED",
+      "skill_call": "place(bin)",
+      "verifier_signal": "ok",
+      "memory_hit": false,
+      "reflect_diagnosis": null,
+      "safety_force_n": 5.06,
+      "violations_total": 0
+    }
+  ]
+}
