@@ -147,8 +147,13 @@ select option {
   animation: pulse-indicator 1.6s ease-in-out 2;
 }
 
+.animate-live-dot {
+  animation: pulse-indicator 1.8s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-telemetry-pulse,
+  .animate-live-dot,
   .animate-spin {
     animation: none !important;
   }

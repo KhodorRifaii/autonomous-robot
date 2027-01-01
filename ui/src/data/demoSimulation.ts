@@ -288,6 +288,15 @@ export function createDemoState(options?: {
     last_diagnosis: null,
     retrieved_patches: options?.retrieved_patches ?? [],
     frame_b64: "",
+    provider: "mock",
+    available_providers: {
+      mock: true,
+      gemini: false,
+      groq: false,
+      mlx_vlm: false,
+    },
+    pip_wrist: true,
+    wrist_frame_b64: null,
   };
 }
 

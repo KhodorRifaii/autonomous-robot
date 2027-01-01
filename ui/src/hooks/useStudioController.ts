@@ -15,21 +15,58 @@ import {
 import type {
   AblationResponse,
   ArmId,
+  AvailableProvidersMap,
   CameraName,
   DestinationName,
   HealthResponse,
   MemoryItem,
   PerturbKind,
+  ProviderName,
   ScenarioName,
   SceneObjectState,
   StateResponse,
   TargetObjectName,
   Vec3,
 } from "../types/studio";
+import { DEFAULT_AVAILABLE_PROVIDERS, PROVIDER_META } from "../types/studio";
 
 export type StudioView = "mission" | "memory" | "ablation";
+export type MissionSubMode = "replays" | "interactive";
 export type ConnectionMode = "connecting" | "live" | "demo";
 export type WsStatus = "disconnected" | "connecting" | "connected" | "reconnecting";
+
+function normalizeProviders(
+  raw?: Partial<AvailableProvidersMap> | null,
+): AvailableProvidersMap {
+  return {
+    mock: raw?.mock ?? true,
+    gemini: Boolean(raw?.gemini),
+    groq: Boolean(raw?.groq),
+    mlx_vlm: Boolean(raw?.mlx_vlm),
+  };
+}
+
+function normalizeStateResponse(raw: StateResponse): StateResponse {
+  return {
+    ...raw,
+    provider: raw.provider ?? "mock",
+    available_providers: normalizeProviders(raw.available_providers),
+    pip_wrist: raw.pip_wrist ?? true,
+    wrist_frame_b64: raw.wrist_frame_b64 ?? null,
+  };
+}
+
+function readInitialSubMode(): MissionSubMode | null {
+  try {
+    const param = new URLSearchParams(window.location.search).get("stage");
+    if (param === "replays" || param === "interactive") {
+      return param;
+    }
+  } catch {
+    // ignore URL read errors
+  }
+  return null;
+}
 
 function readInitialView(): StudioView {
   try {
@@ -45,6 +82,10 @@ function readInitialView(): StudioView {
 
 export function useStudioController() {
   const [activeView, setActiveViewState] = useState<StudioView>(readInitialView);
+  const [missionSubMode, setMissionSubModeState] = useState<MissionSubMode>(
+    () => readInitialSubMode() ?? "replays",
+  );
+  const userPickedSubModeRef = useRef<boolean>(readInitialSubMode() !== null);
   const [mode, setMode] = useState<ConnectionMode>("connecting");
   const [wsStatus, setWsStatus] = useState<WsStatus>("disconnected");
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -91,6 +132,18 @@ export function useStudioController() {
     try {
       const url = new URL(window.location.href);
       url.searchParams.set("view", next);
+      window.history.replaceState({}, "", url.toString());
+    } catch {
+      // ignore history errors
+    }
+  }, []);
+
+  const setMissionSubMode = useCallback((next: MissionSubMode) => {
+    userPickedSubModeRef.current = true;
+    setMissionSubModeState(next);
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set("stage", next);
       window.history.replaceState({}, "", url.toString());
     } catch {
       // ignore history errors
@@ -173,7 +226,7 @@ export function useStudioController() {
       if (!msg) return;
 
       if (msg.type === "state") {
-        setStudioState(msg.payload);
+        setStudioState(normalizeStateResponse(msg.payload));
         setBusy(msg.payload.running);
       } else if (msg.type === "step") {
         setStudioState((prev) => ({
@@ -182,13 +235,25 @@ export function useStudioController() {
           last_diagnosis: msg.payload.diagnosis ?? prev.last_diagnosis,
         }));
       } else if (msg.type === "frame") {
-        const frameB64 = typeof msg.payload === "string" ? msg.payload : msg.payload.frame_b64;
-        if (frameB64) {
-          setStudioState((prev) => ({ ...prev, frame_b64: frameB64 }));
+        if (typeof msg.payload === "string") {
+          if (msg.payload) {
+            const nextFrame = msg.payload;
+            setStudioState((prev) => ({ ...prev, frame_b64: nextFrame }));
+          }
+        } else {
+          const { frame_b64, wrist_frame_b64 } = msg.payload;
+          const hasWristKey = "wrist_frame_b64" in msg.payload;
+          if (frame_b64 || hasWristKey) {
+            setStudioState((prev) => ({
+              ...prev,
+              ...(frame_b64 ? { frame_b64 } : {}),
+              ...(hasWristKey ? { wrist_frame_b64: wrist_frame_b64 ?? null } : {}),
+            }));
+          }
         }
       } else if (msg.type === "done") {
         if (msg.payload.state) {
-          setStudioState(msg.payload.state);
+          setStudioState(normalizeStateResponse(msg.payload.state));
         }
         setBusy(false);
         setStatusMessage(
@@ -251,14 +316,23 @@ export function useStudioController() {
 
         if (unmountedRef.current) return;
         if (stateRes.status === "fulfilled") {
-          setStudioState(stateRes.value);
+          setStudioState(normalizeStateResponse(stateRes.value));
           setBusy(stateRes.value.running);
+        } else if (healthData.available_providers) {
+          setStudioState((prev) => ({
+            ...prev,
+            provider: healthData.provider ?? prev.provider,
+            available_providers: normalizeProviders(healthData.available_providers),
+          }));
         }
         if (memRes.status === "fulfilled") {
           setMemoryPatches(memRes.value.patches);
         }
         if (ablRes.status === "fulfilled") {
           setAblation(ablRes.value);
+        }
+        if (!userPickedSubModeRef.current) {
+          setMissionSubModeState("interactive");
         }
         setStatusMessage(`Connected to FastAPI backend v${healthData.version}.`);
         connectWebSocket();
@@ -274,8 +348,11 @@ export function useStudioController() {
           summary: DEMO_ABLATION_SUMMARY,
           artifact_urls: {},
         });
+        if (!userPickedSubModeRef.current) {
+          setMissionSubModeState("replays");
+        }
         setStatusMessage(
-          "Backend offline on 127.0.0.1:8765. Interactive Demo Replay Mode is active.",
+          "Public Replay Mode · Playing recorded HD MuJoCo episodes (local FastAPI offline).",
         );
       }
     }
@@ -306,6 +383,8 @@ export function useStudioController() {
       seed?: number;
       target_object?: TargetObjectName;
       destination?: DestinationName;
+      provider?: ProviderName;
+      pip_wrist?: boolean;
     }) => {
       if (isLocked) return;
       setErrorBanner(null);
@@ -313,6 +392,8 @@ export function useStudioController() {
       const nextScenario = overrides?.scenario ?? studioState.scenario;
       const nextArm = overrides?.arm ?? studioState.arm;
       const nextCamera = overrides?.camera ?? studioState.camera;
+      const nextProvider = overrides?.provider ?? studioState.provider;
+      const nextPipWrist = overrides?.pip_wrist ?? studioState.pip_wrist;
       const isSingleObjectScenario = nextScenario !== "multi_object_clutter";
       const nextTarget = isSingleObjectScenario
         ? "red_cube"
@@ -334,9 +415,13 @@ export function useStudioController() {
             seed: nextSeed,
             target_object: nextTarget,
             destination: nextDest,
+            provider: nextProvider,
+            pip_wrist: nextPipWrist,
           });
-          setStudioState(updated);
-          setStatusMessage(`Scene reset: ${nextScenario} (${nextArm}).`);
+          setStudioState(normalizeStateResponse(updated));
+          setStatusMessage(
+            `Scene reset: ${nextScenario} (${nextArm} · ${PROVIDER_META[nextProvider].shortLabel}).`,
+          );
         } catch (err) {
           setErrorBanner(
             err instanceof ApiError
@@ -359,8 +444,8 @@ export function useStudioController() {
           ? studioState.trial + 1
           : 1;
 
-      setStudioState(
-        createDemoState({
+      setStudioState({
+        ...createDemoState({
           scenario: nextScenario,
           arm: nextArm,
           camera: nextCamera,
@@ -370,7 +455,11 @@ export function useStudioController() {
           destination: nextDest,
           retrieved_patches: matchingPatches,
         }),
-      );
+        provider: nextProvider,
+        available_providers: studioState.available_providers ?? DEFAULT_AVAILABLE_PROVIDERS,
+        pip_wrist: nextPipWrist,
+        wrist_frame_b64: null,
+      });
       setStatusMessage(
         `Demo scene ready: ${nextScenario} · ${nextArm} · Trial ${nextTrial}.`,
       );
@@ -391,6 +480,46 @@ export function useStudioController() {
     [isLocked, mode, resetScene, studioState.camera],
   );
 
+  const switchProvider = useCallback(
+    async (provider: ProviderName) => {
+      if (studioState.provider === provider) return;
+      const availableMap = studioState.available_providers ?? DEFAULT_AVAILABLE_PROVIDERS;
+      if (mode === "live") {
+        if (!availableMap[provider]) {
+          setErrorBanner(
+            `${PROVIDER_META[provider].label} is unavailable. ${PROVIDER_META[provider].unavailableHint}.`,
+          );
+          return;
+        }
+        if (isLocked) return;
+        await resetScene({ provider });
+        return;
+      }
+      setStudioState((prev) => ({ ...prev, provider }));
+      setStatusMessage(
+        `Brain mode preview set to ${PROVIDER_META[provider].label} (offline replay mode).`,
+      );
+    },
+    [isLocked, mode, resetScene, studioState.available_providers, studioState.provider],
+  );
+
+  const togglePipWrist = useCallback(
+    async (enabled: boolean) => {
+      if (studioState.pip_wrist === enabled) return;
+      if (mode === "live" && !isLocked) {
+        await resetScene({ pip_wrist: enabled });
+      } else {
+        setStudioState((prev) => ({
+          ...prev,
+          pip_wrist: enabled,
+          wrist_frame_b64: enabled ? prev.wrist_frame_b64 : null,
+        }));
+        setStatusMessage(enabled ? "Wrist-cam PiP overlay enabled." : "Wrist-cam PiP overlay hidden.");
+      }
+    },
+    [isLocked, mode, resetScene, studioState.pip_wrist],
+  );
+
   const submitCommand = useCallback(
     async (instruction: string) => {
       const cleaned = instruction.trim();
@@ -406,8 +535,10 @@ export function useStudioController() {
             arm: studioState.arm,
             scenario: studioState.scenario,
             max_steps: 10,
+            provider: studioState.provider,
+            pip_wrist: studioState.pip_wrist,
           });
-          setStudioState(res.state);
+          setStudioState(normalizeStateResponse(res.state));
           await refreshMemory();
           setStatusMessage(
             res.state.scene_state.goal.success
@@ -578,7 +709,7 @@ export function useStudioController() {
         setBusy(true);
         try {
           const res = await studioApi.perturb({ kind });
-          setStudioState(res.state);
+          setStudioState(normalizeStateResponse(res.state));
           setStatusMessage(res.detail);
         } catch (err) {
           setErrorBanner(
@@ -685,13 +816,20 @@ export function useStudioController() {
     demoTimersRef.current.push(timerId);
   }, [ablationRunning, isLocked, mode]);
 
+  const availableProviders: AvailableProvidersMap = normalizeProviders(
+    studioState.available_providers ?? health?.available_providers,
+  );
+
   return {
     activeView,
     setActiveView,
+    missionSubMode,
+    setMissionSubMode,
     mode,
     wsStatus,
     health,
     studioState,
+    availableProviders,
     isLocked,
     errorBanner,
     dismissError: () => setErrorBanner(null),
@@ -707,6 +845,8 @@ export function useStudioController() {
     runAblationBenchmark,
     resetScene,
     switchCamera,
+    switchProvider,
+    togglePipWrist,
     submitCommand,
     triggerPerturb,
   };

@@ -25,6 +25,7 @@ import {
   type StateResponse,
   type TargetObjectName,
 } from "../types/studio";
+import { BrainXRayLive } from "./BrainXRayBar";
 import { ViewportCanvas } from "./ViewportCanvas";
 
 const MISSION_PRESETS: ReadonlyArray<{
@@ -56,6 +57,7 @@ interface MissionStageProps {
   isLiveMode: boolean;
   isLocked: boolean;
   onSwitchCamera: (camera: CameraName) => void;
+  onTogglePipWrist: (enabled: boolean) => void;
   onSubmitCommand: (instruction: string) => void;
   onResetScene: (overrides?: {
     scenario?: ScenarioName;
@@ -72,6 +74,7 @@ export function MissionStage({
   isLiveMode,
   isLocked,
   onSwitchCamera,
+  onTogglePipWrist,
   onSubmitCommand,
   onResetScene,
   onPerturb,
@@ -108,7 +111,11 @@ export function MissionStage({
         isLiveMode={isLiveMode}
         isLocked={isLocked}
         onSwitchCamera={onSwitchCamera}
+        onTogglePipWrist={onTogglePipWrist}
       />
+
+      {/* Animated Brain X-Ray Closed-Loop Pipeline Strip */}
+      <BrainXRayLive state={state} isLiveMode={isLiveMode} />
 
       {/* Natural-Language Command Bar + Presets */}
       <div className="rounded-md border border-[#1E2633] bg-[#111620] p-3">

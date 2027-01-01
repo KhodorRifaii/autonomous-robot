@@ -14,6 +14,10 @@ export type ArmId = "arm0" | "arm1" | "arm2" | "arm3";
 
 export type CameraName = "agentview" | "frontview" | "robot0_eye_in_hand";
 
+export type ProviderName = "mock" | "gemini" | "groq" | "mlx_vlm";
+
+export type AvailableProvidersMap = Record<ProviderName, boolean>;
+
 export type TargetObjectName = "red_cube" | "blue_cube" | "green_cube";
 
 export type DestinationName = "bin" | "sort_zone";
@@ -31,6 +35,8 @@ export interface HealthResponse {
   cameras: CameraName[];
   busy: boolean;
   ui_built: boolean;
+  provider?: ProviderName;
+  available_providers?: Partial<AvailableProvidersMap>;
 }
 
 export interface SceneObjectState {
@@ -194,6 +200,10 @@ export interface StateResponse {
   last_diagnosis: DiagnosisRecord | null;
   retrieved_patches: MemoryItem[];
   frame_b64: string;
+  provider: ProviderName;
+  available_providers: AvailableProvidersMap;
+  pip_wrist: boolean;
+  wrist_frame_b64: string | null;
 }
 
 export interface ResetRequest {
@@ -203,6 +213,8 @@ export interface ResetRequest {
   camera?: CameraName;
   target_object?: TargetObjectName;
   destination?: DestinationName;
+  provider?: ProviderName;
+  pip_wrist?: boolean;
 }
 
 export interface CommandRequest {
@@ -212,6 +224,9 @@ export interface CommandRequest {
   target_object?: TargetObjectName;
   destination?: DestinationName;
   max_steps?: number;
+  reset_first?: boolean;
+  provider?: ProviderName;
+  pip_wrist?: boolean;
 }
 
 export interface CommandResponse {
@@ -294,12 +309,73 @@ export interface AblationResponse {
   artifact_urls: AblationArtifactUrls;
 }
 
+export interface WsFramePayload {
+  frame_b64: string;
+  wrist_frame_b64?: string | null;
+  camera?: CameraName;
+  step_index?: number;
+}
+
 export type LiveWsMessage =
   | { type: "state"; payload: StateResponse }
   | { type: "step"; payload: StepRecord }
-  | { type: "frame"; payload: { frame_b64: string; camera?: CameraName } | string }
+  | { type: "frame"; payload: WsFramePayload | string }
   | { type: "done"; payload: { state?: StateResponse; task_success?: boolean; [key: string]: unknown } }
   | { type: "error"; payload: { detail?: string; message?: string } | string };
+
+export type ReplayPhase =
+  | "PLAN"
+  | "EXECUTE"
+  | "FAIL"
+  | "PERTURB"
+  | "REFLECT"
+  | "MEMORY_HIT"
+  | "SAFETY_OK"
+  | "VERIFIED";
+
+export interface ReplayTimelineEvent {
+  t_s: number;
+  step_index: number;
+  stage_label: string;
+  phase: ReplayPhase;
+  skill_call: string;
+  verifier_signal: string;
+  memory_hit: boolean;
+  reflect_diagnosis: string | null;
+  safety_force_n: number;
+  violations_total: number;
+}
+
+export type ReplaySummaryValue = string | number | boolean | number[];
+
+export interface ReplayBundle {
+  id: string;
+  title: string;
+  subtitle: string;
+  scenario: ScenarioName;
+  arm: string;
+  provider: string;
+  fps: number;
+  duration_s: number;
+  video_file: string;
+  task_success: boolean;
+  violations_total: number;
+  summary_metrics: Record<string, ReplaySummaryValue>;
+  timeline: ReplayTimelineEvent[];
+}
+
+export interface ReplaySyncSnapshot {
+  bundle: ReplayBundle;
+  currentTime: number;
+  activeIdx: number;
+  activeEvent: ReplayTimelineEvent;
+  seenEvents: ReplayTimelineEvent[];
+  latestDiagnosisEvent: ReplayTimelineEvent | null;
+  hasMemoryHit: boolean;
+  hasPerturbOrFail: boolean;
+  hasReflect: boolean;
+  isPlaying: boolean;
+}
 
 export const ALL_SCENARIOS: readonly ScenarioName[] = [
   "clean",
@@ -317,6 +393,50 @@ export const ALL_CAMERAS: readonly CameraName[] = [
   "frontview",
   "robot0_eye_in_hand",
 ] as const;
+
+export const ALL_PROVIDERS: readonly ProviderName[] = [
+  "mock",
+  "gemini",
+  "groq",
+  "mlx_vlm",
+] as const;
+
+export const DEFAULT_AVAILABLE_PROVIDERS: AvailableProvidersMap = {
+  mock: true,
+  gemini: false,
+  groq: false,
+  mlx_vlm: false,
+};
+
+export const PROVIDER_META: Record<
+  ProviderName,
+  { label: string; shortLabel: string; unavailableHint: string; shortHint: string }
+> = {
+  mock: {
+    label: "Offline Mock",
+    shortLabel: "Mock",
+    unavailableHint: "Deterministic local planner (always available)",
+    shortHint: "Local deterministic",
+  },
+  gemini: {
+    label: "Gemini Live VLM",
+    shortLabel: "Gemini",
+    unavailableHint: "Set GEMINI_API_KEY in local terminal",
+    shortHint: "Set GEMINI_API_KEY",
+  },
+  groq: {
+    label: "Groq",
+    shortLabel: "Groq",
+    unavailableHint: "Set GROQ_API_KEY in local terminal",
+    shortHint: "Set GROQ_API_KEY",
+  },
+  mlx_vlm: {
+    label: "Local MLX VLM",
+    shortLabel: "MLX VLM",
+    unavailableHint: "Install mlx-vlm on Apple Silicon",
+    shortHint: "Install mlx-vlm",
+  },
+};
 
 export const ALL_TARGETS: readonly TargetObjectName[] = [
   "red_cube",
@@ -372,5 +492,5 @@ export const SCENARIO_LABELS: Record<ScenarioName, string> = {
 export const CAMERA_LABELS: Record<CameraName, string> = {
   agentview: "Agent View",
   frontview: "Front View",
-  robot0_eye_in_hand: "Eye-in-Hand",
+  robot0_eye_in_hand: "Wrist Cam",
 };

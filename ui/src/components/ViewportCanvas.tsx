@@ -1,4 +1,4 @@
-import { Camera, CheckCircle2, Crosshair, Loader2 } from "lucide-react";
+import { Camera, CheckCircle2, Crosshair, Loader2, PictureInPicture2 } from "lucide-react";
 import {
   ALL_CAMERAS,
   CAMERA_LABELS,
@@ -12,6 +12,7 @@ interface ViewportCanvasProps {
   isLiveMode: boolean;
   isLocked: boolean;
   onSwitchCamera: (camera: CameraName) => void;
+  onTogglePipWrist: (enabled: boolean) => void;
 }
 
 const CUBE_COLORS: Record<string, { fill: string; stroke: string; label: string }> = {
@@ -335,6 +336,7 @@ export function ViewportCanvas({
   isLiveMode,
   isLocked,
   onSwitchCamera,
+  onTogglePipWrist,
 }: ViewportCanvasProps) {
   const hasFrame = Boolean(state.frame_b64 && state.frame_b64.trim().length > 0);
   const imgSrc = hasFrame
@@ -342,6 +344,20 @@ export function ViewportCanvas({
       ? state.frame_b64
       : `data:image/jpeg;base64,${state.frame_b64}`
     : "";
+
+  const hasWristFrame = Boolean(
+    state.wrist_frame_b64 && state.wrist_frame_b64.trim().length > 0,
+  );
+  const wristImgSrc = hasWristFrame
+    ? state.wrist_frame_b64!.startsWith("data:")
+      ? state.wrist_frame_b64!
+      : `data:image/jpeg;base64,${state.wrist_frame_b64!}`
+    : "";
+  const showWristPip =
+    isLiveMode &&
+    state.pip_wrist &&
+    hasWristFrame &&
+    state.camera !== "robot0_eye_in_hand";
 
   return (
     <div className="relative overflow-hidden rounded-md border border-[#1E2633] bg-[#0B1017]">
@@ -358,6 +374,38 @@ export function ViewportCanvas({
         ) : (
           <ProceduralSimCanvas state={state} />
         )}
+
+        {/* Live Floating Wrist-Cam PiP Inset Overlay */}
+        {showWristPip ? (
+          <button
+            type="button"
+            disabled={isLocked}
+            onClick={() => onSwitchCamera("robot0_eye_in_hand")}
+            aria-label="Wrist camera picture-in-picture feed — click to switch main viewport to Wrist Cam"
+            title="Click to enlarge Wrist Cam (Eye-in-Hand)"
+            className="group absolute bottom-3 end-3 z-10 aspect-[4/3] w-[28%] max-w-[180px] overflow-hidden rounded border-[1.5px] border-[#22D3EE]/80 bg-[#0A0D12] p-0 shadow-[0_8px_24px_rgba(0,0,0,0.65)] transition-colors hover:border-[#67E8F9] disabled:cursor-default"
+          >
+            <img
+              src={wristImgSrc}
+              alt="Live eye-in-hand wrist camera feed"
+              width={160}
+              height={120}
+              className="h-full w-full object-cover"
+            />
+            <span className="pointer-events-none absolute inset-x-0 top-0 flex items-center gap-1 bg-[#0A0D12]/80 px-1.5 py-0.5 text-start backdrop-blur-sm">
+              <span
+                className="animate-live-dot h-1.5 w-1.5 shrink-0 rounded-full bg-[#22D3EE]"
+                aria-hidden="true"
+              />
+              <span className="font-mono-tech truncate text-[8px] font-semibold tracking-wider text-[#E6ECF5] sm:hidden">
+                WRIST CAM
+              </span>
+              <span className="font-mono-tech hidden truncate text-[8.5px] font-semibold tracking-wider text-[#E6ECF5] sm:inline">
+                WRIST CAM · EYE-IN-HAND
+              </span>
+            </span>
+          </button>
+        ) : null}
 
         {/* Unified non-overlapping Top HUD bar */}
         <div className="pointer-events-none absolute inset-x-2.5 top-2.5 flex flex-wrap items-center justify-between gap-1.5">
@@ -413,7 +461,7 @@ export function ViewportCanvas({
                 disabled={isLocked && isLiveMode}
                 aria-pressed={active}
                 onClick={() => onSwitchCamera(cam)}
-                className={`min-h-[34px] rounded border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                className={`min-h-[36px] rounded border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-[34px] ${
                   active
                     ? "border-[#22D3EE]/70 bg-[#161D2A] text-[#22D3EE]"
                     : "border-[#1E2633] bg-[#0A0D12] text-[#A3B1C6] hover:border-[#5A6D8A] hover:text-[#E6ECF5]"
@@ -423,6 +471,27 @@ export function ViewportCanvas({
               </button>
             );
           })}
+          <button
+            type="button"
+            disabled={(isLocked && isLiveMode) || state.camera === "robot0_eye_in_hand"}
+            aria-pressed={state.pip_wrist && state.camera !== "robot0_eye_in_hand"}
+            title={
+              state.camera === "robot0_eye_in_hand"
+                ? "Wrist Cam is already active as main camera"
+                : isLiveMode
+                  ? "Toggle floating Eye-in-Hand wrist-cam PiP overlay"
+                  : "Wrist PiP toggle (live MuJoCo stream only)"
+            }
+            onClick={() => onTogglePipWrist(!state.pip_wrist)}
+            className={`inline-flex min-h-[36px] items-center gap-1 rounded border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-[34px] ${
+              state.pip_wrist && state.camera !== "robot0_eye_in_hand"
+                ? "border-[#22D3EE]/70 bg-[#22D3EE]/12 text-[#22D3EE]"
+                : "border-[#1E2633] bg-[#0A0D12] text-[#A3B1C6] hover:border-[#5A6D8A] hover:text-[#E6ECF5]"
+            }`}
+          >
+            <PictureInPicture2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>Wrist PiP</span>
+          </button>
         </div>
       </div>
     </div>
